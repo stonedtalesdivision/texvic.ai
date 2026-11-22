@@ -122,6 +122,10 @@ export interface CuratedReelPackage {
 
 // Banned generic hook and script patterns that instantly fail editorial standards
 export const GENERIC_HOOK_PATTERNS = [
+  /^in\s+(1[0-9]{3}|20[0-2][0-9])\b/i,
+  /^during\s+(1[0-9]{3}|20[0-2][0-9])\b/i,
+  /^in the declassified case of/i,
+  /^deep\s+(in|beneath|under)\s+the\b/i,
   /did you know/i,
   /imagine if/i,
   /this will blow your mind/i,
@@ -281,7 +285,7 @@ export function auditScriptSimplicityAndClarity(voiceScript: string, isFinalScen
 
   // 3. Proper closure check for the final scene
   if (isFinalScene) {
-    const closureIndicators = /\b(in the end|today|today,|takeaway|reminds us|result|outcome|so what|proves|shows|now,|what do you think|surprised you|consequence|means that|lesson|teaches us)\b/i;
+    const closureIndicators = /\b(in the end|today|today,|takeaway|reminds us|result|outcome|so what|proves|shows|now,|what do you think|surprised you|consequence|means that|lesson|teaches us|still|sealed|unsolved|unexplained|send this)\b/i;
     if (!closureIndicators.test(text) && !text.includes('?')) {
       feedback.push('Final scene lacks a clear takeaway or conclusion. Ensure the ending feels intentional and resolves the story.');
       score -= 15;
@@ -521,12 +525,14 @@ Return ONLY valid JSON matching this schema:
   "notes": "Brief editorial summary of why this subject is credible and has high universal global appeal."
 }`;
 
+  const researchModels = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
+
   // 1. Try Gemini Live Web Search Grounding
   if (apiKey) {
     try {
       const ai = new GoogleGenAI({ apiKey });
       let response: any = null;
-      for (const model of ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']) {
+      for (const model of researchModels) {
         try {
           response = await ai.models.generateContent({
             model,
@@ -542,7 +548,7 @@ Return ONLY valid JSON matching this schema:
         }
       }
 
-      const text = response.text?.trim() || '';
+      const text = response?.text?.trim() || '';
       if (text) {
         const cleaned = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
         const parsed = JSON.parse(cleaned);
@@ -623,7 +629,7 @@ Return ONLY valid JSON matching this schema:
 }`;
 
       let directResponse: any = null;
-      for (const model of ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']) {
+      for (const model of researchModels) {
         try {
           directResponse = await ai.models.generateContent({
             model,
@@ -639,7 +645,7 @@ Return ONLY valid JSON matching this schema:
         }
       }
 
-      const text = directResponse.text?.trim() || '';
+      const text = directResponse?.text?.trim() || '';
       if (text) {
         const cleaned = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
         const parsed = JSON.parse(cleaned);
@@ -1527,7 +1533,7 @@ export async function selectOptimalHook(dossier: ResearchDossier): Promise<Candi
   const candidates: CandidateHook[] = [
     {
       angle: 'concrete_anomaly',
-      hookText: `In 1958, engineers built a 25-ton blast door under a luxury resort—and for 34 years, no guest knew it was there.`,
+      hookText: `Engineers hid a 25-ton blast door under a luxury resort—and for 34 years, no guest knew it was there.`,
       promise: 'Explains the secret purpose and hidden construction of the Greenbrier congressional nuclear bunker.',
       score: 92,
       reason: 'Names concrete numbers, concrete place, and immediate curiosity dilemma without clickbait.',
@@ -1535,7 +1541,7 @@ export async function selectOptimalHook(dossier: ResearchDossier): Promise<Candi
     },
     {
       angle: 'specific_detail_trigger',
-      hookText: `In 2016, a single misspelled word on a wire transfer stopped the largest bank heist in world history.`,
+      hookText: `A single misspelled word on a wire transfer stopped the largest bank heist in world history.`,
       promise: 'Reconstructs how the Bangladesh central bank hackers were halted by a routing typo.',
       score: 95,
       reason: 'High specificity, verifiable historical event, zero generic filler.',
@@ -1553,9 +1559,9 @@ export async function selectOptimalHook(dossier: ResearchDossier): Promise<Candi
 
   // If dossier has facts, synthesize a bespoke hook based on real verified facts
   if (dossier.verifiedFacts && dossier.verifiedFacts.length > 0) {
-    const rawPremise = dossier.centralPremise.trim();
-    // Do not slice mid-sentence with ellipsis; keep full clean premise
-    const hookText = rawPremise.replace(/\.+$/, '');
+    const rawPremise = dossier.centralPremise.trim().replace(/\.+$/, '');
+    const stripped = rawPremise.replace(/^(In|During|On)\s+(?:[A-Za-z]+\s+)?\d{4},?\s+/i, '');
+    const hookText = stripped.charAt(0).toUpperCase() + stripped.slice(1);
     const customized: CandidateHook = {
       angle: 'evidence_led_premise',
       hookText,
@@ -2352,8 +2358,8 @@ export function generateDistinctReelHashtags(
     }
   }
 
-  // Combine: exactly 3-4 topic-specific tags + 1-2 brand tags (total 5-6 tags max)
-  const uniqueTags = Array.from(new Set(candidateTags)).slice(0, 4);
+  // Combine: exactly 3 topic-specific tags + 2 brand tags (5 tags max for Instagram 2026)
+  const uniqueTags = Array.from(new Set(candidateTags)).slice(0, 3);
   return [...uniqueTags, ...brandTags];
 }
 
@@ -2428,9 +2434,8 @@ export function generateDynamicBespokeCaption(
 }
 
 /**
- * Ensures each chapter has concrete visual search queries (3-second cut rule),
- * with each cut strictly locked to concrete physical visual keywords,
- * eliminating spoken narration fragments that cause unrelated stock footage to be selected.
+ * Ensures each chapter has concrete visual search queries (3-second cut rule).
+ * Cut 1 (0-3s) is forced to motion_video to stop the scroll; Cut 2 (3-6s) drops the real archival proof.
  */
 export function ensureChapterCuts(
   scene: any,
@@ -2453,7 +2458,6 @@ export function ensureChapterCuts(
   const archivalQuery = String(scene?.archivalQuery || '').trim();
   const archetypeFallbacks = getThematicArchetypeQueries(cleanSubject, topicContext || '', voiceScript);
 
-  // Helper to test if a candidate query looks like a spoken voice sentence fragment rather than visual keyword
   const isSpokenSentence = (q: string) => {
     if (!q || q.length > 50) return true;
     if (/[?.!]$/.test(q.trim())) return true;
@@ -2464,12 +2468,12 @@ export function ensureChapterCuts(
 
   for (let c = 0; c < requiredCuts; c++) {
     const clause = visualBeats[c] || visualBeats[0] || cleanSubject;
-    const isOpeningHook = (sceneIndex === 0 && c === 0);
-    const cutType = isOpeningHook ? 'archival_image' : 'motion_video';
+    // Cut 1 (0-3s) MUST be motion_video to stop the scroll; Cut 2 (3-6s) drops the real archival proof
+    const isArchivalProofBeat = (sceneIndex === 0 && c === 1) || (sceneIndex > 0 && c === 0 && sceneIndex % 2 === 1);
+    const cutType: VisualCutBeat['type'] = isArchivalProofBeat ? 'archival_image' : 'motion_video';
 
-    // Formulate concrete visual query
     let visualQuery = '';
-    if (isOpeningHook) {
+    if (isArchivalProofBeat) {
       visualQuery = archivalQuery || cleanSubject;
     } else if (aiCuts[c]?.query && !isSpokenSentence(aiCuts[c].query)) {
       visualQuery = aiCuts[c].query;
@@ -2499,9 +2503,7 @@ export function ensureChapterCuts(
 
 /**
  * Uses Generative AI (Gemini Flash) to synthesize a 100% bespoke, non-formulaic,
- * cinema-grade documentary Reel script tailored exclusively to the unique subject.
- * Eliminates repetitive template structures, stock phrases, and predictable scene patterns.
- * Generates dynamic 45-90s long-form multi-chapter scripts (5-8 chapters) with 3-second cuts.
+ * high-retention documentary Reel script in the 25-32s sweet spot.
  */
 export async function generateAiReelScript(
   dossier: ResearchDossier,
@@ -2538,8 +2540,8 @@ export async function generateAiReelScript(
   const cleanSubject = (dossier.subject || '').split(/[:\-\—\(]/)[0].trim() || 'This historical event';
 
   const prompt = `You are the Senior Documentary Director and Scriptwriter for "${brandName}" (${brandHandle}).
-Your mission is to produce a high-retention, cinema-grade Instagram Reel & YouTube Short script in the viral 25 to 35 second sweet spot (~65 to 85 words total across exactly 4 chapters).
-Tone: 8th-grade reading level. Conversational, dark, investigative documentary tone. Like an investigative journalist breaking down a declassified case file.
+Your mission is to produce a high-retention Instagram Reel & YouTube Short script in the 25 to 32 second sweet spot (~60 to 78 words total across exactly 4 chapters).
+Tone: 8th-grade reading level. Punchy, dark, conversational investigative storytelling. Zero textbook intros.
 
 TOPIC RESEARCH DOSSIER:
 Subject: "${dossier.subject}"
@@ -2551,66 +2553,56 @@ ${(dossier.verifiedFacts || []).map(f => `- ${f}`).join('\n')}
 Uncertainties / Investigation Limits:
 ${(dossier.uncertaintiesOrLimits || []).map(u => `- ${u}`).join('\n')}
 
-STRICT SCRIPTING & NARRATIVE ARCHITECTURE RULES:
+STRICT SCRIPTING & RETENTION RULES:
 
-1. HIGH-RETENTION 4-CHAPTER PROGRESSION (25s TO 35s TOTAL / ~65 TO 85 WORDS TOTAL):
-   - Never repeat the same claim or fact twice. Every chapter must advance the story with fresh narrative developments.
-   - Total length: 65 to 85 words (approx. 16 to 22 words per chapter).
-   - WORLDWIDE AUDIENCE PERSPECTIVE (TARGETING ALL 2+ BILLION INSTAGRAM USERS):
-     * Do NOT write as an American local news broadcast. Avoid domestic U.S. federal agency tropes ("the FBI", "the CIA", "Hoover", "U.S. Congress").
-     * Frame stories through global, universal authorities: "international forensic teams", "archaeological expeditions", "satellite telemetry networks", "declassified naval archives".
-     * MANDATORY DUAL MEASUREMENTS: Whenever mentioning distance, depth, height, or weight, always include BOTH metric and imperial units (e.g. "12,000 meters—nearly 40,000 feet", "40 kilometers across (25 miles)", "300 meters beneath the surface").
-   - ADAPT TO THE REAL HISTORICAL GENRE (NEVER INVENT FAKE LAB/CHEMICAL ANOMALIES):
-     * For International Heists & Covert Operations (e.g. Antwerp Diamond Vault, Dresden Green Vault, Bangladesh Bank cyber heist):
-       Focus on human motives, tactical blueprints, blind spots in high-tech sensors, unexpected betrayals, and international police manhunts.
-     * For Ancient Enigmas & Relics (e.g. Great Pyramid hidden chambers, Antikythera Mechanism, Nazca Lines, Terracotta Army):
-       Focus on real physical materials, cosmic-ray muon scans, carbon dating, subterranean engineering, and craftsmanship mysteries.
-     * For Forbidden Geography & Deep Earth Phenomena (e.g. Svalbard Seed Vault, Nazca geoglyphs, Mariana Trench, Socotra Island):
-       Focus on extreme physics, banned sovereign airspace, oceanic isolation, and deep geological discoveries.
-   - Structure into EXACTLY 4 progressive chapters with DYNAMIC, STORY-SPECIFIC bottom HUD chapter labels:
-     * CHAPTER 1 — THE CURIOSITY-GAP HOOK (0-4s / ~16-20 words): DO NOT START WITH GENERIC INTRODUCTIONS ("In this video", "Today we look at", "Archival records show"). Open immediately with high-tension conflict or impossible paradox that names "${cleanSubject}" and stops thumbs dead in their tracks across the globe (e.g., "In 2003, thieves cracked an Antwerp vault protected by 10 layers of seismic sensors—without tripping a single alarm."). HUD label: "ARCHIVAL DOSSIER" or "ARCHIVAL RECORD".
-     * CHAPTER 2 — THE CORE CONFLICT / THE MISSION (5-12s / ~16-20 words): Reveal the stakes, what the secret objective was, or the official version told to the public. HUD label: e.g. "HISTORICAL ORIGIN" or "THE OPERATION".
-     * CHAPTER 3 — THE CRITICAL TWIST / BREAKDOWN (13-22s / ~16-20 words): The central shock, blunder, contradiction, or confidential confession that breaks standard expectations. HUD label: e.g. "TURNING POINT", "CRITICAL EVIDENCE", or "COVERT TWIST".
-     * CHAPTER 4 — THE LOOP CLIMAX / VERDICT (23-30s / ~14-18 words): The final resolution, aftermath, or compelling debate verdict. CRITICAL: MUST BE A COMPLETE, FINISHED SENTENCE. NEVER end on a trailing clause (e.g., NEVER "which explains why...", NEVER "as the secret of..."). Deliver the punchline, then ask a punchy closing question (e.g., "Did officials cover it up? Share your theory below."). HUD label: e.g. "HISTORICAL VERDICT".
+1. HIGH-RETENTION 4-CHAPTER PROGRESSION (25s TO 32s TOTAL / ~60 TO 78 WORDS TOTAL):
+   - Never repeat the same claim twice. Every chapter must advance the story with a concrete escalation.
+   - WORLDWIDE AUDIENCE PERSPECTIVE:
+     * Avoid domestic U.S. agency tropes ("the FBI", "the CIA", "Hoover", "U.S. Congress") unless strictly necessary to the event.
+     * Include dual measurements where helpful (e.g. "12,000 meters—nearly 40,000 feet").
+   - Structure into EXACTLY 4 progressive chapters with SHORT 2-3 word HUD labels:
+     * CHAPTER 1 — THE PATTERN-INTERRUPT HOOK (0-3s / 10-14 words MAX):
+       - STRICTLY BANNED OPENINGS: NEVER start with a year ("In 1974...", "In 2003..."), a location ("Deep in..."), or "Archival records show".
+       - Start mid-action with an impossible contradiction or unsettling physical detail about "${cleanSubject}".
+       - Good: "Thieves emptied a 10-layer diamond vault using a single bottle of hairspray."
+       - Good: "A sealed steel door was found 400 feet underground—locked from the inside."
+       - HUD label: 2-3 punchy words max (e.g., "LOCKED FROM INSIDE", "HAIRSPRAY HEIST").
+     * CHAPTER 2 — THE SETUP & STAKES (4-11s / 15-18 words): Drop the year and location HERE, after the viewer is already hooked. Explain why it should have been impossible. HUD label: e.g. "THE IMPOSSIBLE VAULT" or "THE COVER STORY".
+     * CHAPTER 3 — THE TWIST / EVIDENCE (12-21s / 15-18 words): The specific blunder, physical clue, or hidden detail that broke the official story. HUD label: e.g. "THE FATAL MISTAKE" or "HIDDEN EVIDENCE".
+     * CHAPTER 4 — THE UNRESOLVED VERDICT & SHARE TRIGGER (22-30s / 12-16 words): Deliver the chilling aftermath in a COMPLETE sentence. Do NOT end with generic "What do you think?" filler—end with an unresolved detail that makes viewers send it to a friend (e.g., "Decades later, the missing tapes are still sealed—and no one has explained why."). HUD label: e.g. "STILL UNSOLVED".
 
-2. STRICT VOCABULARY & STYLE RULES (NO ACADEMIC JARGON):
-   - 8th-grade reading level. Natural, spoken cadence.
+2. STRICT VOCABULARY RULES (NO ACADEMIC JARGON):
+   - 8th-grade reading level. Short, punchy sentences (under 15 words per sentence).
    - STRICTLY BANNED PHRASES: "isotopic ratio", "spectral imaging", "physical anomaly endures", "reconsider the boundaries of experimentation", "enduring anomaly", "testament to the limits", "scientific community remains baffled", "discrepancy", "spatial telemetry".
-   - Replace complex science terms with plain physical descriptions (e.g., instead of "spectroscopic carbon discrepancy", say "radiocarbon tests dated the parchment to 1420").
 
 3. DYNAMIC 3-SECOND VISUAL CUTS PER CHAPTER:
-   - For EACH chapter, generate a "cuts" array with 2 to 4 distinct visual beats (one cut for every ~3 seconds of narration).
-   - Chapter 1, Cut 1 MUST be type: "archival_image" showing the actual historical artifact/document/photograph (e.g., "${cleanSubject} photo", "${cleanSubject} document", "${cleanSubject} map").
-   - At least 30% of cuts across the entire Reel MUST be type: "archival_image".
+   - For EACH chapter, generate a "cuts" array with 2 to 3 distinct visual beats (one cut every ~3 seconds).
+   - Chapter 1, Cut 1 MUST be type: "motion_video" (high-contrast cinematic motion that stops the scroll immediately).
+   - Chapter 1, Cut 2 MUST be type: "archival_image" showing the real historical artifact/document/photograph ("${cleanSubject}").
    - STRICT TRANSLATION RULE FOR SEARCH QUERIES:
-     * NEVER output abstract words ("isotopic", "spectral", "anomaly", "discrepancy", "endures", "aerospace").
-     * Translate every beat into concrete, physical, visually searchable 2-3 word nouns/actions with dark/archival mood:
-       - Bad: "spectral imaging aerospace" -> Good: "ultraviolet light scan", "laser microscope lens", "x-ray film dark"
-       - Bad: "declassified defense files" -> Good: "classified stamped folder", "microfilm reader archive", "old typewriter dark"
-       - Bad: "ancient botanical anomaly" -> Good: "ancient book candlelight", "strange plant illustration", "parchment folio dark"
-       - Bad: "espionage operation betrayal" -> Good: "bank vault lock dark", "vintage telephone dark", "briefcase documents dark"
+     * NEVER output abstract words ("isotopic", "spectral", "anomaly", "discrepancy", "endures").
+     * Use concrete, physical, visually searchable 2-3 word nouns/actions with dark mood (e.g. "bank vault lock dark", "ultraviolet light scan", "vintage telephone dark").
 
 4. BESPOKE INSTAGRAM CAPTION (120-150 WORDS) & NON-REPETITIVE HASHTAGS:
-   - The caption must be an engaging, high-retention investigative case file (~120-150 words). Break down the documented historical event, anomaly, or heist: what officials announced in public vs the physical evidence that challenged it.
-   - DO NOT use generic boilerplate or rigid "Theory A / Theory B / Theory C" templates. Write like an investigative journalist releasing a declassified case file.
-   - Conclude with a varied, provocative discussion question (e.g. "Did officials cover it up, or was it an unexplained technical failure? Share your theory below.") and a clean save/share CTA line.
-   - "hashtags": An array of 5-6 hashtags. EXACTLY 3-4 must be unique topic/subject tags (e.g. #sanxingdui, #ancientchina, #bronzeage; or #rarebooks, #bookheist, #truecrimehistory), plus 1-2 brand tags (#theuntoldarchive, #untoldhistory). DO NOT repeat the same generic hashtags across different subjects.
+   - Write an investigative case file (~120-150 words) contrasting the official story with the physical evidence.
+   - End with a specific debate question and a save/share CTA.
+   - "hashtags": 5 hashtags total (3 topic-specific + 2 brand tags: #theuntoldarchive, #untoldhistory).
 
 Return ONLY valid JSON matching this schema:
 {
   "title": "Compelling Title Naming Subject (max 45 chars)",
-  "hookText": "Opening hook sentence naming artifact in first 3 seconds",
+  "hookText": "Opening 10-14 word pattern-interrupt hook (NO year at the start)",
   "narrativeStructure": "chronological_reconstruction",
   "scenes": [
     {
       "order": 1,
-      "chapterLabel": "ARCHIVAL DOSSIER",
+      "chapterLabel": "2-3 WORD HOOK LABEL",
       "headline": "SHORT HEADLINE",
-      "highlight": "CORE PHRASE",
+      "highlight": "3-5 BOLD WORDS",
       "subline": "Brief supporting context",
-      "voiceScript": "Exact spoken narration for this chapter (14-18 words, spoken documentary cadence, zero academic or bureaucratic filler). Total reel must stay under 35 seconds.",
+      "voiceScript": "Exact spoken narration for this chapter (10-18 words, complete sentences only).",
       "visualDescription": "Physical description of the chapter scene.",
-      "onScreenText": "SHORT PUNCHY HUD TEXT",
+      "onScreenText": "3-5 BOLD WORDS",
       "transition": "cut",
       "bRollKeywords": ["concrete search query 1", "concrete search query 2"],
       "archivalQuery": "Specific artifact or historical document query for Wikimedia",
@@ -2618,19 +2610,19 @@ Return ONLY valid JSON matching this schema:
       "visualTheme": "minimal-dark",
       "visualFormat": "full-bleed-cinematic",
       "accentColor": "#d4af37",
-      "pacingEffect": "subtle-drift",
+      "pacingEffect": "zoom-in",
       "cuts": [
         {
           "cutOrder": 1,
-          "type": "archival_image",
-          "query": "Specific artifact or historical document query for Wikimedia",
-          "description": "Archival photograph of the physical artifact or document"
+          "type": "motion_video",
+          "query": "dark vault door opening",
+          "description": "Dramatic slow push-in on heavy steel vault lock in low light"
         },
         {
           "cutOrder": 2,
-          "type": "stock_broll",
-          "query": "dark museum archive",
-          "description": "Slow motion archival storage shelves under dim lighting"
+          "type": "archival_image",
+          "query": "Specific artifact or historical document query for Wikimedia",
+          "description": "Archival photograph of the physical artifact or document"
         }
       ]
     }
@@ -2642,22 +2634,8 @@ Return ONLY valid JSON matching this schema:
   const isEspionageOrOperation = /operation|spy|espionage|sabotage|fbi|cia|kgb|heist|bank|theft|robbery|war|nazi|military|bunker|choke point|chokepoint/i.test(`${dossier.subject} ${vertical.niche} ${dossier.centralPremise}`);
 
   const defaultLabels = isEspionageOrOperation
-    ? [
-      'ARCHIVAL DOSSIER',
-      'THE OPERATION',
-      'TURNING POINT',
-      'THE BETRAYAL',
-      'CLASSIFIED COVERUP',
-      'HISTORICAL VERDICT'
-    ]
-    : [
-      'ARCHIVAL RECORD',
-      'HISTORICAL ORIGIN',
-      'KEY EVIDENCE',
-      'CRITICAL TWIST',
-      'UNRESOLVED RECORD',
-      'FINAL VERDICT'
-    ];
+    ? ['HIDDEN OPERATION', 'THE COVER STORY', 'THE FATAL MISTAKE', 'STILL CLASSIFIED']
+    : ['IMPOSSIBLE CLUE', 'THE OFFICIAL STORY', 'HIDDEN EVIDENCE', 'STILL UNSOLVED'];
 
   const sanitizeParsedScenes = (parsed: any): boolean => {
     if (!parsed || !Array.isArray(parsed.scenes) || parsed.scenes.length < 4) return false;
@@ -2666,36 +2644,43 @@ Return ONLY valid JSON matching this schema:
 
     parsed.scenes.forEach((s: any, idx: number) => {
       if (!s.chapterLabel) {
-        s.chapterLabel = defaultLabels[idx] || 'CLASSIFIED ANOMALY';
+        s.chapterLabel = defaultLabels[idx] || 'CLASSIFIED FILE';
       }
       let script = String(s.voiceScript || '').trim();
 
-      // Enforce Chapter 1 explicitly names the artifact/subject in the opening sentence
-      if (idx === 0) {
-        const subjectWords = cleanSubject.toLowerCase().split(/\s+/).filter(w => w.length > 3);
-        const scriptLower = script.toLowerCase();
-        const hasSubject = subjectWords.length > 0
-          ? subjectWords.some(w => scriptLower.includes(w))
-          : scriptLower.includes(cleanSubject.toLowerCase());
-        if (!hasSubject) {
-          // Do NOT prepend "Subject: script" — that created unnatural pauses corrupting TTS silence detection.
-          // Instead just leave the script as-is; the subject is already in the reel title/headline.
-          // script = `${cleanSubject}: ${script}`;
-        }
-      }
-
-      // Ban/scrub any academic jargon
+      // Scrub any academic jargon
       for (const pattern of BANNED_ACADEMIC_FILLER) {
         if (pattern.test(script)) {
           script = script.replace(pattern, 'documented evidence');
         }
       }
 
-      // Enforce fast, punchy documentary pacing: cap each scene at 20 words max (~6-7s)
-      const words = script.split(/\s+/).filter(Boolean);
-      if (words.length > 20) {
-        script = words.slice(0, 20).join(' ').replace(/[,;:\-\s]+$/, '') + '.';
+      // If Chapter 1 still slipped a leading "In 19XX, " or "During 19XX, ", strip it so it opens mid-action
+      if (idx === 0) {
+        script = script.replace(/^(In|During|On)\s+(?:[A-Za-z]+\s+)?\d{4},?\s+/i, '');
+        if (script.length > 0) {
+          script = script.charAt(0).toUpperCase() + script.slice(1);
+        }
       }
+
+      // Sentence-aware word cap (max 24 words) — NEVER chop mid-sentence
+      const words = script.split(/\s+/).filter(Boolean);
+      if (words.length > 24) {
+        const sentences = script.match(/[^.!?]+[.!?]+/g) || [script];
+        let trimmed = '';
+        for (const sent of sentences) {
+          const candidate = (trimmed + ' ' + sent).trim();
+          if (candidate.split(/\s+/).filter(Boolean).length <= 24) {
+            trimmed = candidate;
+          } else {
+            break;
+          }
+        }
+        if (trimmed.length >= 15) {
+          script = trimmed;
+        }
+      }
+
       s.voiceScript = script;
 
       const estWords = script.split(/\s+/).filter(Boolean).length;
@@ -2703,24 +2688,21 @@ Return ONLY valid JSON matching this schema:
       s.cuts = ensureChapterCuts(s, idx, numCuts, cleanSubject, dossier.subject);
     });
 
-    // Ensure non-repetitive bespoke caption and viral CTA
     if (!parsed.caption || String(parsed.caption).trim().length < 80) {
       parsed.caption = generateDynamicBespokeCaption(cleanSubject, dossier, brandHandle);
     } else if (!/Save|💾|Share|📤/i.test(parsed.caption)) {
       parsed.caption = parsed.caption.trim() + '\n\n💾 Save this file for your investigation | 📤 Share with someone who loves mysteries';
     }
 
-    // Ensure 100% topic-specific, non-repetitive hashtags
     parsed.hashtags = generateDistinctReelHashtags(cleanSubject, dossier, parsed.hashtags);
-
     return true;
   };
 
-  // 1. Primary: Try Gemini Models
+  // 1. Primary: Try Gemini Models (includes stable gemini-2.5-flash fallback)
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
   if (apiKey && apiKey.length >= 5) {
     const ai = new GoogleGenAI({ apiKey });
-    const modelsToTry = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+    const modelsToTry = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
 
     for (const model of modelsToTry) {
       try {
@@ -2746,7 +2728,7 @@ Return ONLY valid JSON matching this schema:
         const parsed = JSON.parse(cleaned);
 
         if (sanitizeParsedScenes(parsed)) {
-          console.info(`[Content Intelligence] 🎬 Bespoke AI documentary script synthesized via Gemini (${model}) for "${dossier.subject}" (${parsed.scenes.length} chapters, 45-90s long-form).`);
+          console.info(`[Content Intelligence] 🎬 Bespoke AI documentary script synthesized via Gemini (${model}) for "${dossier.subject}" (${parsed.scenes.length} chapters).`);
           return parsed;
         }
       } catch (err: any) {
@@ -2790,7 +2772,7 @@ Return ONLY valid JSON matching this schema:
           const cleaned = String(content).replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
           const parsed = JSON.parse(cleaned);
           if (sanitizeParsedScenes(parsed)) {
-            console.info(`[Content Intelligence] 🎬 Bespoke AI documentary script synthesized via Nemotron (${model}) for "${dossier.subject}" (${parsed.scenes.length} chapters, 45-90s long-form).`);
+            console.info(`[Content Intelligence] 🎬 Bespoke AI documentary script synthesized via Nemotron (${model}) for "${dossier.subject}" (${parsed.scenes.length} chapters).`);
             return parsed;
           }
         }
@@ -2813,14 +2795,12 @@ export async function constructDocumentaryReelPackage(
   vertical: ContentVertical
 ): Promise<CuratedReelPackage> {
   const persona = getActivePersona();
-  const brandName = persona.brand || 'The Untold Archive';
   const brandHandle = persona.handle || '@theuntoldarch';
-  const brandTag = brandHandle.replace(/^@/, '#');
 
-  // Helper to dynamically calibrate duration for high-retention pacing (5.0s min, 7.5s max per scene, total 25-32s)
-  const calcDuration = (script: string, minSec = 5.0): number => {
+  // High-retention pacing: 4.5s min for tight Scene 1 hook, 7.5s max per scene, ~25-30s total
+  const calcDuration = (script: string, minSec = 4.5): number => {
     const wordCount = (script || '').trim().split(/\s+/).filter(Boolean).length;
-    return Math.min(7.5, Math.max(minSec, Number(((wordCount / 2.4) + 0.8).toFixed(1))));
+    return Math.min(7.5, Math.max(minSec, Number(((wordCount / 2.4) + 0.6).toFixed(1))));
   };
 
   // 1. Primary Generation: Bespoke AI Script Generation with Zero Pattern Repetition
@@ -2835,18 +2815,8 @@ export async function constructDocumentaryReelPackage(
   const isOperationGenre = /operation|espionage|spy|sabotage|heist|infiltrat|military|covert|fbi|cia|pastorius/i.test(`${dossier.subject} ${dossier.centralPremise || ''}`);
 
   const defaultChapterLabels = isOperationGenre
-    ? [
-      'ARCHIVAL DOSSIER',
-      'THE OPERATION',
-      'CRITICAL TWIST',
-      'HISTORICAL VERDICT'
-    ]
-    : [
-      'ARCHIVAL RECORD',
-      'PRIMARY INQUIRY',
-      'CRITICAL EVIDENCE',
-      'HISTORICAL VERDICT'
-    ];
+    ? ['HIDDEN OPERATION', 'THE COVER STORY', 'THE FATAL MISTAKE', 'STILL CLASSIFIED']
+    : ['IMPOSSIBLE CLUE', 'THE OFFICIAL STORY', 'HIDDEN EVIDENCE', 'STILL UNSOLVED'];
 
   if (aiScript && Array.isArray(aiScript.scenes) && aiScript.scenes.length >= 3) {
     reelTitle = aiScript.title || reelTitle;
@@ -2863,9 +2833,10 @@ export async function constructDocumentaryReelPackage(
       'satellite-telemetry',
       'full-bleed-cinematic'
     ];
+    // Scene 1 opens with active zoom-in instead of slow subtle-drift
     const pacingEffects: CuratedScene['pacingEffect'][] = [
-      'subtle-drift',
       'zoom-in',
+      'flash-cut',
       'slide-up',
       'pulse'
     ];
@@ -2881,9 +2852,9 @@ export async function constructDocumentaryReelPackage(
       const headline = (s.headline || '').trim().toUpperCase() || fallbackCtx.headline;
       const highlight = (s.highlight || '').trim().toUpperCase() || headline;
       const subline = (s.subline || '').trim() || s.voiceScript.slice(0, 60);
-      const sceneDur = calcDuration(s.voiceScript, 6.0);
+      const sceneDur = calcDuration(s.voiceScript, idx === 0 ? 4.5 : 5.5);
       const numCuts = Math.max(2, Math.ceil(sceneDur / 3.0));
-      const chapterLabel = s.chapterLabel || defaultChapterLabels[idx] || 'CLASSIFIED ANOMALY';
+      const chapterLabel = s.chapterLabel || defaultChapterLabels[idx] || 'CLASSIFIED FILE';
       const historicalEra = (s as any).historicalEra || detectHistoricalEra(cleanSubject, `${dossier.subject} ${s.voiceScript || ''}`);
       const visualBeats = (Array.isArray((s as any).visualBeats) && (s as any).visualBeats.length === numCuts)
         ? (s as any).visualBeats
@@ -2900,21 +2871,21 @@ export async function constructDocumentaryReelPackage(
         voiceScript: s.voiceScript.trim(),
         visualDescription: s.visualDescription || fallbackCtx.imagePrompt,
         onScreenText: s.onScreenText || s.highlight || headline,
-        transition: s.transition || (idx === aiScript.scenes.length - 1 ? 'fade-out' : 'smooth-cut'),
+        transition: s.transition || (idx === aiScript.scenes.length - 1 ? 'fade-out' : 'cut'),
         bRollKeywords: Array.isArray(s.bRollKeywords) && s.bRollKeywords.length > 0 ? s.bRollKeywords : fallbackCtx.keywords,
         archivalQuery: s.archivalQuery || fallbackCtx.archivalQuery,
         imagePrompt: s.imagePrompt || fallbackCtx.imagePrompt,
         visualTheme: s.visualTheme || (idx % 2 === 0 ? 'minimal-dark' : 'monochrome-bold'),
         visualFormat: s.visualFormat || visualFormats[idx % visualFormats.length],
         accentColor: s.accentColor || accentColors[idx % accentColors.length],
-        pacingEffect: s.pacingEffect || pacingEffects[idx % pacingEffects.length],
+        pacingEffect: idx === 0 ? 'zoom-in' : (s.pacingEffect || pacingEffects[idx % pacingEffects.length]),
         cuts,
         historicalEra,
         visualBeats
       };
     });
   } else {
-    // 2. Resilient Organic Fallback (4-Chapter High-Retention Documentary in 25-30s)
+    // 2. Resilient Organic Fallback (Direct hook, zero "In the declassified case of..." boilerplate)
     console.warn(`[Content Intelligence] AI script generation offline; assembling 4-chapter high-retention documentary for "${dossier.subject}"...`);
 
     const cleanSubject = dossier.subject
@@ -2926,35 +2897,35 @@ export async function constructDocumentaryReelPackage(
 
     const fact0 = dossier.verifiedFacts[0] ? dossier.verifiedFacts[0].trim().replace(/\.+$/, '') : dossier.centralPremise;
     const fact1 = dossier.verifiedFacts[1] ? dossier.verifiedFacts[1].trim().replace(/\.+$/, '') : '';
-    const fact2 = dossier.verifiedFacts[2] ? dossier.verifiedFacts[2].trim().replace(/\.+$/, '') : '';
     const aftermath = dossier.uncertaintiesOrLimits[0] ? dossier.uncertaintiesOrLimits[0].trim().replace(/\.+$/, '') : '';
 
     const sc0Context = extractContextualSceneKeywords(cleanSubject, fact0, 0);
     const sc1Context = extractContextualSceneKeywords(cleanSubject, fact1, 1);
-    const sc2Context = extractContextualSceneKeywords(cleanSubject, fact2, 2);
+    const sc2Context = extractContextualSceneKeywords(cleanSubject, aftermath, 2);
     const sc3Context = extractContextualSceneKeywords(cleanSubject, aftermath, 3);
 
-    // Build plain, conversational storytelling sentences in 8th-grade English without academic filler
-    const premiseText = dossier.centralPremise ? dossier.centralPremise.trim().replace(/\.+$/, '') : fact0;
+    // Strip leading dates from fallback premise so Frame 1 never opens like a textbook
+    const rawPremise = (dossier.centralPremise || fact0).trim().replace(/\.+$/, '');
+    const punchyPremise = rawPremise.replace(/^(In|During|On)\s+(?:[A-Za-z]+\s+)?\d{4},?\s+/i, '');
+    const scene1Script = `${punchyPremise.charAt(0).toUpperCase() + punchyPremise.slice(1)}.`;
 
-    const scene1Script = `In the declassified case of ${cleanSubject}, what officials announced in public hid a shocking reality: ${premiseText}.`;
     const scene2Script = isOperationGenre
-      ? `Operatives were deployed under extreme secrecy. ${fact0}. But behind closed doors, the plan was already breaking down.`
-      : `Here is what primary records reveal. ${fact0}. Mainstream history dismissed it as an ordinary record.`;
+      ? `${fact0}. Officials kept the entire operation completely hidden from the public.`
+      : `${fact0}. For years, mainstream accounts dismissed it as nothing unusual.`;
     const scene3Script = isOperationGenre
-      ? `Then came the catastrophic twist: ${fact1 || fact0}. A confidential confession dismantled the entire operation from inside.`
-      : `Then archival investigators uncovered a shocking contradiction: ${fact1 || fact0}. The physical evidence broke standard theories.`;
-    const scene4Script = `So how did ${cleanSubject} really end? ${aftermath || 'The file was stamped classified for decades.'} Which theory do you believe: coverup or coincidence?`;
+      ? `Then everything unraveled: ${fact1 || fact0}. One overlooked detail exposed the whole plan.`
+      : `Then investigators found something they couldn't explain: ${fact1 || fact0}.`;
+    const scene4Script = `${aftermath || `Decades later, the real files on ${cleanSubject} are still sealed.`} Send this to someone who loves unexplained history.`;
 
     const rawSceneScripts = [
       { script: scene1Script, label: defaultChapterLabels[0], ctx: sc0Context, format: 'full-bleed-cinematic' as const, accent: BRAND_PALETTE.antiqueGold },
       { script: scene2Script, label: defaultChapterLabels[1], ctx: sc1Context, format: 'classified-dossier' as const, accent: BRAND_PALETTE.slateSteel },
       { script: scene3Script, label: defaultChapterLabels[2], ctx: sc2Context, format: 'satellite-telemetry' as const, accent: BRAND_PALETTE.deepTelemetryCyan },
-      { script: scene4Script, label: defaultChapterLabels[3], ctx: sc3Context, format: 'classified-dossier' as const, accent: BRAND_PALETTE.warningRust }
+      { script: scene4Script, label: defaultChapterLabels[3], ctx: sc3Context, format: 'full-bleed-cinematic' as const, accent: BRAND_PALETTE.warningRust }
     ];
 
     scenes = rawSceneScripts.map((item, idx) => {
-      const dur = calcDuration(item.script, 6.0);
+      const dur = calcDuration(item.script, idx === 0 ? 4.5 : 5.5);
       const numCuts = Math.max(2, Math.ceil(dur / 3.0));
       const historicalEra = detectHistoricalEra(cleanSubject, `${dossier.subject} ${item.script}`);
       const visualBeats = splitNarrationIntoVisualBeats(item.script || cleanSubject, numCuts);
@@ -2970,14 +2941,14 @@ export async function constructDocumentaryReelPackage(
         voiceScript: item.script,
         visualDescription: `Cinematic archival visualization of ${cleanSubject} (${item.label})`,
         onScreenText: item.label,
-        transition: idx === rawSceneScripts.length - 1 ? 'fade-out' : 'smooth-cut',
+        transition: idx === rawSceneScripts.length - 1 ? 'fade-out' : 'cut',
         bRollKeywords: item.ctx.keywords,
         archivalQuery: item.ctx.archivalQuery,
         imagePrompt: item.ctx.imagePrompt,
         visualTheme: idx % 2 === 0 ? 'minimal-dark' : 'monochrome-bold',
         visualFormat: item.format,
         accentColor: item.accent,
-        pacingEffect: idx === 0 ? 'subtle-drift' : idx === 1 ? 'zoom-in' : 'pulse',
+        pacingEffect: idx === 0 ? 'zoom-in' : idx === 1 ? 'flash-cut' : 'pulse',
         cuts,
         historicalEra,
         visualBeats
@@ -2990,7 +2961,7 @@ export async function constructDocumentaryReelPackage(
 
   const pkg: CuratedReelPackage = {
     title: reelTitle,
-    verticalBadge: (vertical.badge || "DECLASSIFIED").replace(/[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/gu, "").replace(/[\[\]]/g, "").trim().slice(0, 22),
+    verticalBadge: (vertical.badge || 'DECLASSIFIED').replace(/[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/gu, '').replace(/[\[\]]/g, '').trim().slice(0, 22),
     niche: vertical.niche,
     narrativeStructure: structure,
     researchDossier: dossier,
@@ -3005,7 +2976,7 @@ export async function constructDocumentaryReelPackage(
       predictedPotential: {
         score: 85,
         label: 'model_estimate',
-        rationale: 'Bespoke AI documentary script with original non-repeating narrative arc, specific B-roll terms, and verified facts.'
+        rationale: 'Pattern-interrupt hook, motion-first opening cut, sentence-safe pacing, and verified facts.'
       },
       flags: [],
       rejectionReasons: []
