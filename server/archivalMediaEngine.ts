@@ -30,7 +30,7 @@ function hashKey(str: string): string {
   return crypto.createHash('md5').update(str).digest('hex').slice(0, 16);
 }
 
-const BAD_ARCHIVAL_TITLE_PATTERN = /flag|icon|symbol|logo|insignia|emblem|coat_of_arms|collage|diptych|triptych|montage|multi[-_]?panel|souvenir|postcard[-_]?rack|gift[-_]?shop|qr[-_]?code|barcode|locator[-_]?map|blank[-_]?map|wikimedia|commons[-_]?logo|oojs|ambox|edit-clear|question_book|padlock|stub|wiki/i;
+const BAD_ARCHIVAL_TITLE_PATTERN = /flag|icon|symbol|logo|insignia|emblem|coat_of_arms|collage|diptych|triptych|montage|multi[-_]?panel|souvenir|postcard[-_]?rack|gift[-_]?shop|qr[-_]?code|barcode|locator[-_]?map|blank[-_]?map|wikimedia|commons[-_]?logo|oojs|ambox|edit-clear|question_book|padlock|stub|wiki|\.gif$/i;
 
 /**
  * Queries English Wikipedia's curated article media-list for authentic historical photographs
@@ -44,35 +44,75 @@ async function fetchWikipediaArticleImages(
     'User-Agent': 'TheUntoldArchive/1.0 (contact@theuntoldarch.com; documentary education project)'
   };
 
+  // Expand candidate search terms with rarest distinctive nouns (e.g. "Lascaux" from "Sealed Gallery of Lascaux")
+  const expandedTerms: string[] = [];
   for (const rawTerm of searchTerms.slice(0, 3)) {
-    const cleanTerm = rawTerm
+    const clean = rawTerm
       .replace(/^(the|a|an)\s+/i, '')
       .replace(/[:\-\—\(].*$/, '')
       .trim();
+    if (clean.length >= 4) expandedTerms.push(clean);
+    const rareWords = clean
+      .replace(/[^a-zA-Z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter(w => w.length >= 5 && !/^(gallery|sealed|hidden|secret|mystery|ancient|discovery|story|chronicle|event|incident|floors|buried|infinite|forbidden)$/i.test(w));
+    if (rareWords.length > 0) {
+      expandedTerms.push(rareWords[rareWords.length - 1]);
+    }
+  }
+
+  for (const cleanTerm of Array.from(new Set(expandedTerms)).slice(0, 4)) {
     if (cleanTerm.length < 4) continue;
 
     try {
-      const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(cleanTerm)}&srlimit=2&format=json`;
+      const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(cleanTerm)}&srlimit=3&format=json`;
       const sResp = await fetch(searchUrl, { headers, signal: AbortSignal.timeout(7000) });
       if (!sResp.ok) continue;
       const sData: any = await sResp.json();
       const hits: any[] = sData?.query?.search || [];
 
+      const termTokens = cleanTerm
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter(w => w.length >= 5 && !/^(gallery|sealed|hidden|secret|mystery|ancient|discovery|story|chronicle|event|incident|floors|buried|infinite|forbidden)$/i.test(w));
+
+      // Sort Wikipedia hits so articles whose title contains our distinctive entity come FIRST
+      hits.sort((a, b) => {
+        const aTitle = String(a?.title || '').toLowerCase();
+        const bTitle = String(b?.title || '').toLowerCase();
+        const aMatch = termTokens.filter(tk => aTitle.includes(tk)).length;
+        const bMatch = termTokens.filter(tk => bTitle.includes(tk)).length;
+        return bMatch - aMatch;
+      });
+
       for (const hit of hits) {
         const pageTitle = String(hit?.title || '').trim();
         if (!pageTitle) continue;
+        // Skip overly broad single-word encyclopedia topics unless the query itself matches the title
+        const lowerPageTitle = pageTitle.toLowerCase();
+        if (pageTitle.split(/\s+/).length === 1 &&
+            /^(art|history|science|cave|city|ocean|earth|war|time|water|gold|music|painting)$/i.test(pageTitle) &&
+            !termTokens.includes(lowerPageTitle)) {
+          continue;
+        }
+        // If our query has distinctive entities (e.g. "lascaux") and this encyclopedia page doesn't match any of them in its title, skip broad pages
+        if (termTokens.length > 0 && !termTokens.some(tk => lowerPageTitle.includes(tk)) && hits.some(h => termTokens.some(tk => String(h?.title || '').toLowerCase().includes(tk)))) {
+          continue;
+        }
+
         const mediaUrl = `https://en.wikipedia.org/api/rest_v1/page/media-list/${encodeURIComponent(pageTitle.replace(/ /g, '_'))}`;
         const mResp = await fetch(mediaUrl, { headers, signal: AbortSignal.timeout(8000) });
         if (!mResp.ok) continue;
         const mData: any = await mResp.json();
         const items: any[] = Array.isArray(mData?.items) ? mData.items : [];
 
-        const candidates: Array<{ title: string; url: string; width: number; height: number; mime: string }> = [];
+        const candidates: Array<{ title: string; url: string; width: number; height: number; mime: string; relevance: number }> = [];
         for (const item of items) {
           if (item?.type !== 'image') continue;
           const title = String(item?.title || '');
           if (!title || BAD_ARCHIVAL_TITLE_PATTERN.test(title)) continue;
-          if (/\.svg$/i.test(title)) continue;
+          if (/\.(svg|gif|tif|tiff)$/i.test(title)) continue;
           if (options.usedTitles?.has(title)) continue;
 
           // Pick highest-resolution srcset entry available (prefer >= 800px)
@@ -80,6 +120,7 @@ async function fetchWikipediaArticleImages(
           const bestSrc = srcset[srcset.length - 1]?.src || srcset[0]?.src || '';
           if (!bestSrc) continue;
           const fullUrl = bestSrc.startsWith('//') ? `https:${bestSrc}` : bestSrc;
+          if (/\.gif(\?|$)/i.test(fullUrl)) continue;
           if (options.usedUrls?.has(fullUrl)) continue;
 
           const width = Number(item?.original?.width || srcset[srcset.length - 1]?.width || 1000);
@@ -89,16 +130,25 @@ async function fetchWikipediaArticleImages(
             if (ratio < 0.42 || ratio > 2.4) continue;
           }
 
+          const lowerItemTitle = title.toLowerCase();
+          let relevance = 0;
+          for (const tk of termTokens) {
+            if (lowerItemTitle.includes(tk)) relevance += 10;
+            if (lowerPageTitle.includes(tk)) relevance += 4;
+          }
+
           candidates.push({
             title,
             url: fullUrl,
             width,
             height,
-            mime: 'image/jpeg'
+            mime: 'image/jpeg',
+            relevance
           });
         }
 
         if (candidates.length > 0) {
+          candidates.sort((a, b) => b.relevance - a.relevance);
           console.info(`[Archival Engine] 📖 Found ${candidates.length} curated Wikipedia photos from "${pageTitle}" for "${cleanTerm}".`);
           return candidates;
         }

@@ -154,7 +154,7 @@ export const GENERAL_ATMOSPHERIC_FALLBACKS = [
 export const DARK_ARCHIVE_FALLBACK_QUERIES = GENERAL_ATMOSPHERIC_FALLBACKS;
 
 // Strict negative filter regex against modern civilian domestic / lifestyle / mismatched urban skyline footage
-export const BANNED_STOCK_TAGS = /sofa|couch|bedroom|living[-_]?room|student|homework|school|classroom|studying?|laptop|casual|girl[-_]?reading|woman[-_]?reading|boy[-_]?reading|man[-_]?reading|kid|child|teen|teenager|cute|domestic|home[-_]?interior|coffee[-_]?cup|office[-_]?meeting|corporate|handshake|fitness|workout|gym|dancing|smile|smiling|family|fashion[-_]?model|clothing[-_]?store|shopping|basketball|hoop|soccer|football|tennis|halloween|costume|selfie|party|wedding|bride|groom|bikini|beach[-_]?resort|dubai|skyscraper|skyscrapers|downtown|moscow[-_]?city|emirates|traffic[-_]?jam|catwalk/i;
+export const BANNED_STOCK_TAGS = /sofa|couch|bedroom|living[-_]?room|student|homework|school|classroom|studying?|laptop|casual|girl[-_]?reading|woman[-_]?reading|boy[-_]?reading|man[-_]?reading|kid|child|teen|teenager|cute|domestic|home[-_]?interior|coffee[-_]?cup|office[-_]?meeting|corporate|handshake|fitness|workout|gym|dancing|smile|smiling|family|fashion[-_]?model|clothing[-_]?store|shopping|basketball|hoop|soccer|football|tennis|halloween|costume|selfie|party|wedding|bride|groom|bikini|beach[-_]?resort|dubai|skyscraper|skyscrapers|downtown|moscow[-_]?city|emirates|traffic[-_]?jam|catwalk|\bvj\b|neon[-_]?loop|psychedelic|kaleidoscope|fractal|disco|graffiti|holiday|vacation|sunny[-_]?beach|relaxing|screensaver/i;
 
 /**
  * Returns concrete physical visual search queries matched to a topic's historical archetype.

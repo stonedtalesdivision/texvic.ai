@@ -91,9 +91,9 @@ interface GeminiTtsModelSpec {
 // Verified empirically: 3.8-flash-tts & 3.8-flash-lite-tts support speechMetadata + audio/wav;
 // 3.1-flash-tts-preview & 2.5-flash-preview-tts return headerless 24kHz audio/l16 PCM and reject speechMetadata.
 const GEMINI_TTS_MODELS: ReadonlyArray<GeminiTtsModelSpec> = [
-  { model: 'gemini-3.8-flash-tts', supportsSpeechMetadata: true },
   { model: 'gemini-3.1-flash-tts-preview', supportsSpeechMetadata: false },
   { model: 'gemini-2.5-flash-preview-tts', supportsSpeechMetadata: false },
+  { model: 'gemini-3.8-flash-tts', supportsSpeechMetadata: true },
   { model: 'gemini-3.8-flash-lite-tts', supportsSpeechMetadata: true }
 ];
 
