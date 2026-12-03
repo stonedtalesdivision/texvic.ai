@@ -373,7 +373,7 @@ export const CarouselPostCreator: React.FC<CarouselPostCreatorProps> = ({
 
               {/* Slide Top Bar */}
               <div className="relative z-10 flex items-center justify-between text-xs text-slate-400 font-medium">
-                <span className="font-bold text-amber-400">@theuntoldarch</span>
+                <span className="font-bold text-amber-400">@creator</span>
                 <span className="text-[10px] uppercase tracking-wider font-mono bg-slate-900/80 px-2 py-0.5 rounded-md border border-slate-800">
                   Part 0{activeSlideIndex + 1}
                 </span>

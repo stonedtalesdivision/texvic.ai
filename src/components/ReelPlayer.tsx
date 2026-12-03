@@ -1245,11 +1245,11 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
             <div className="w-7 h-7 rounded-full bg-gradient-to-tr from-cyan-400 via-purple-500 to-pink-500 p-[1.5px] flex items-center justify-center shadow-md shadow-purple-500/20">
               <div className="w-full h-full rounded-full bg-[#0b0f19] flex items-center justify-center">
                 <span className="text-[9px] font-black tracking-tighter bg-gradient-to-tr from-amber-400 via-rose-400 to-cyan-400 bg-clip-text text-transparent">
-                  UA
+                  IG
                 </span>
               </div>
             </div>
-            <span className="text-xs font-bold tracking-tight">@theuntoldarch</span>
+            <span className="text-xs font-bold tracking-tight">Creator Preview</span>
             <button className="text-[10px] font-bold px-2 py-0.5 rounded-md border border-white/50 bg-white/10 backdrop-blur-md hover:bg-white/20 transition-all">
               Follow
             </button>

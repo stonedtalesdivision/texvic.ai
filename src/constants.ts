@@ -145,16 +145,16 @@ export const PRODUCTION_TRENDING_AUDIOS: TrendingAudio[] = [
 
 export const DEFAULT_ACCOUNT_ANALYTICS: AccountAnalytics = {
   profile: {
-    handle: '@theuntoldarch',
-    name: 'The Untold Archive',
+    handle: '@creator',
+    name: 'Creator Studio',
     avatar: '',
     followers: 0,
     followersChange: 0,
     following: 0,
     postsCount: 0,
-    category: 'Untold World Mysteries',
-    bio: '🌍 Untold World Events, Heists & Mysteries\n⚡ Stories that sound like fiction, but are 100% real\n🎬 Cinematic investigations published daily',
-    isVerified: true
+    category: 'Creator / Business',
+    bio: '',
+    isVerified: false
   },
   metrics: {
     impressions: 0,

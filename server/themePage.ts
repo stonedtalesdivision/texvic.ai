@@ -110,6 +110,7 @@ export const CONTENT_VERTICALS: ContentVertical[] = [
 ];
 
 import { getActiveAccount } from './database.js';
+import { getCurrentUserId, isOwnerUser } from './requestContext.js';
 import { AccountPersona, ContentPillar } from '../src/types.js';
 
 export const DEFAULT_THEME_PROFILE = {
@@ -133,36 +134,114 @@ export const DEFAULT_THEME_PROFILE = {
 export const DEFAULT_SARLX_PROFILE = DEFAULT_THEME_PROFILE;
 export const THEME_PAGE_PROFILE = DEFAULT_THEME_PROFILE;
 
+function buildNeutralDefaultPersona(handle = '@creator', brand = 'Creator Studio', niche = 'High-Retention Short-Form Content'): AccountPersona {
+  const cleanHandle = handle.startsWith('@') ? handle : `@${handle}`;
+  return {
+    brand,
+    handle: cleanHandle,
+    niche,
+    audience: `Curious Instagram Reels & YouTube Shorts viewers interested in ${niche}`,
+    toneOfVoice: ['Authentic', 'Direct', 'Engaging', 'Story-Driven'],
+    visualDirection: 'High-contrast vertical 9:16 cinematic lighting, crisp motion cuts, clean typography overlay',
+    accentColors: ['#38bdf8', '#818cf8', '#34d399'],
+    defaultCta: `Save this reel 📌 | Follow ${cleanHandle} for daily insights`,
+    contentPillars: [
+      {
+        id: 'custom_creator_pillar',
+        niche,
+        badge: brand.toUpperCase().slice(0, 18),
+        description: `High-retention short-form stories, breakdowns, and actionable insights in ${niche}.`,
+        pillars: [niche],
+        sampleHooks: [
+          `Most people miss this hidden detail about ${niche} — until you look closer.`,
+          `Here is the counterintuitive truth behind ${niche} that top creators actually use.`
+        ],
+        visualAesthetic: 'Crisp vertical 9:16 b-roll, dynamic motion cuts, high-contrast studio typography'
+      }
+    ]
+  };
+}
+
 export function getActivePersona(): AccountPersona {
+  const userId = getCurrentUserId();
+  const ownerWorkspace = isOwnerUser(userId);
   try {
-    const active = getActiveAccount();
+    const active = getActiveAccount(userId);
+    const activeHandle = active?.username
+      ? (active.username.startsWith('@') ? active.username : `@${active.username}`)
+      : (ownerWorkspace ? DEFAULT_THEME_PROFILE.handle : '@creator');
+    const activeBrand = active?.name
+      || (active?.username ? active.username.replace(/^@/, '') : (ownerWorkspace ? DEFAULT_THEME_PROFILE.brand : 'Creator Studio'));
+
     if (active?.persona_json) {
       const parsed = JSON.parse(active.persona_json);
+      const fallback = ownerWorkspace
+        ? DEFAULT_THEME_PROFILE
+        : buildNeutralDefaultPersona(activeHandle, activeBrand, parsed.niche || active?.biography?.slice(0, 60) || 'High-Retention Short-Form Content');
+
+      const resolvedNiche = ownerWorkspace
+        ? (parsed.niche || DEFAULT_THEME_PROFILE.niche)
+        : (parsed.niche || fallback.niche);
+
+      const resolvedPillars: ContentVertical[] = ownerWorkspace
+        ? CONTENT_VERTICALS
+        : (Array.isArray(parsed.contentPillars) && parsed.contentPillars.length > 0 && typeof parsed.contentPillars[0] === 'object' && parsed.contentPillars[0].niche)
+          ? parsed.contentPillars
+          : [{
+              id: `custom_${userId}`,
+              niche: resolvedNiche,
+              badge: (parsed.brand || activeBrand).toUpperCase().slice(0, 18),
+              description: `Original high-retention Reels for ${parsed.brand || activeBrand} in ${resolvedNiche}.`,
+              pillars: Array.isArray(parsed.contentPillars) && parsed.contentPillars.length > 0
+                ? parsed.contentPillars.map((p: any) => typeof p === 'string' ? p : String(p?.niche || p?.title || resolvedNiche))
+                : [resolvedNiche],
+              sampleHooks: [
+                `Nobody talks about this side of ${resolvedNiche}.`,
+                `30 seconds that completely changes how you think about ${resolvedNiche}.`
+              ],
+              visualAesthetic: parsed.visualDirection || fallback.visualDirection
+            }];
+
       return {
-        ...parsed,
-        niche: DEFAULT_THEME_PROFILE.niche,
-        audience: DEFAULT_THEME_PROFILE.audience,
-        contentPillars: CONTENT_VERTICALS
+        brand: parsed.brand || activeBrand,
+        handle: parsed.handle || activeHandle,
+        niche: resolvedNiche,
+        audience: parsed.audience || parsed.targetAudience || fallback.audience,
+        toneOfVoice: Array.isArray(parsed.toneOfVoice) ? parsed.toneOfVoice : (parsed.tone ? [String(parsed.tone)] : ['Authentic', 'Direct', 'Engaging']),
+        visualDirection: parsed.visualDirection || parsed.visualStyle || fallback.visualDirection,
+        accentColors: Array.isArray(parsed.accentColors) ? parsed.accentColors : ['#38bdf8', '#fbbf24', '#34d399'],
+        defaultCta: parsed.defaultCta || (ownerWorkspace ? DEFAULT_THEME_PROFILE.defaultCta : `Save this reel 📌 | Follow ${parsed.handle || activeHandle}`),
+        contentPillars: resolvedPillars
       };
     }
-    // If account has handle/name but no persona yet
+
+    // Account exists with handle/name but no Content DNA configured yet
     if (active && (active.username || active.name)) {
-      const handle = active.username ? (active.username.startsWith('@') ? active.username : `@${active.username}`) : DEFAULT_THEME_PROFILE.handle;
-      const brand = active.name || (active.username ? active.username.replace(/^@/, '') : DEFAULT_THEME_PROFILE.brand);
-      return {
-        brand,
-        handle,
-        niche: active.biography ? active.biography.slice(0, 40) : DEFAULT_THEME_PROFILE.niche,
-        audience: DEFAULT_THEME_PROFILE.audience,
-        toneOfVoice: ['Authentic', 'Intriguing', 'Direct', 'Engaging'],
-        visualDirection: DEFAULT_THEME_PROFILE.visualDirection,
-        accentColors: ['#fbbf24', '#38bdf8', '#34d399'],
-        defaultCta: `Comment 'STORY' below for the declassified breakdown 📜 | Save this post 📌 | Follow ${handle}`,
-        contentPillars: CONTENT_VERTICALS
-      };
+      if (ownerWorkspace) {
+        return {
+          brand: activeBrand,
+          handle: activeHandle,
+          niche: DEFAULT_THEME_PROFILE.niche,
+          audience: DEFAULT_THEME_PROFILE.audience,
+          toneOfVoice: ['Authentic', 'Intriguing', 'Direct', 'Engaging'],
+          visualDirection: DEFAULT_THEME_PROFILE.visualDirection,
+          accentColors: ['#fbbf24', '#38bdf8', '#34d399'],
+          defaultCta: DEFAULT_THEME_PROFILE.defaultCta,
+          contentPillars: CONTENT_VERTICALS
+        };
+      }
+      return buildNeutralDefaultPersona(
+        activeHandle,
+        activeBrand,
+        active.biography ? active.biography.slice(0, 60) : 'High-Retention Short-Form Content'
+      );
     }
   } catch (err) {
     console.warn('[Theme Page] Error getting active account persona:', err);
+  }
+
+  if (!ownerWorkspace) {
+    return buildNeutralDefaultPersona();
   }
 
   return {

@@ -1,7 +1,9 @@
 import { DatabaseSync } from 'node:sqlite';
+import crypto from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import { encryptSecret, decryptSecret } from './tokenVault.js';
+import { DEFAULT_OWNER_USER_ID, getCurrentUserId, isOwnerUser } from './requestContext.js';
 
 const DB_DIR = path.join(process.cwd(), 'data');
 if (!fs.existsSync(DB_DIR)) {
@@ -18,6 +20,24 @@ db.exec(`
 `);
 
 db.exec(`
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    name TEXT,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS user_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
+
   CREATE TABLE IF NOT EXISTS account_connections (
     id TEXT PRIMARY KEY, platform TEXT NOT NULL, account_id TEXT, username TEXT, name TEXT,
     profile_picture_url TEXT, biography TEXT, followers_count INTEGER DEFAULT 0,
@@ -237,6 +257,111 @@ try { db.exec(`ALTER TABLE reels ADD COLUMN audit_json TEXT`); } catch {}
 try { db.exec(`ALTER TABLE reels ADD COLUMN cover_url TEXT`); } catch {}
 try { db.exec(`ALTER TABLE reels ADD COLUMN cover_path TEXT`); } catch {}
 try { db.exec(`ALTER TABLE reels ADD COLUMN syndication_json TEXT DEFAULT '{}'`); } catch {}
+
+// Multi-tenant user_id migration across all workspace tables (existing data preserved under DEFAULT_OWNER_USER_ID)
+const MULTI_TENANT_TABLES = [
+  'account_connections',
+  'reels',
+  'posts',
+  'comments_inbox',
+  'insights_snapshots',
+  'background_jobs',
+  'video_jobs',
+  'media_assets',
+  'asset_usage',
+  'autonomous_config',
+  'autonomous_logs',
+  'interaction_agents',
+  'agent_activity_logs',
+  'competitor_hooks',
+  'dm_conversations',
+  'lead_magnet_triggers',
+  'visual_usage_history'
+];
+
+for (const tableName of MULTI_TENANT_TABLES) {
+  try {
+    const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as any[];
+    if (cols.length > 0 && !cols.some((c: any) => c.name === 'user_id')) {
+      db.exec(`ALTER TABLE ${tableName} ADD COLUMN user_id TEXT NOT NULL DEFAULT '${DEFAULT_OWNER_USER_ID}'`);
+    }
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_${tableName}_user_id ON ${tableName}(user_id)`);
+  } catch (migErr) {
+    console.warn(`[Database] user_id migration notice for ${tableName}:`, migErr);
+  }
+}
+
+// Relax global keyword UNIQUE constraint on lead_magnet_triggers so multiple users can use the same keyword (e.g. 'GUIDE', 'A')
+try {
+  const triggerTableSql = (db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='lead_magnet_triggers'").get() as any)?.sql || '';
+  if (/keyword\s+TEXT\s+UNIQUE/i.test(triggerTableSql)) {
+    db.exec(`
+      BEGIN;
+      CREATE TABLE lead_magnet_triggers_v2 (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL DEFAULT '${DEFAULT_OWNER_USER_ID}',
+        keyword TEXT NOT NULL,
+        resource_name TEXT NOT NULL,
+        resource_url TEXT NOT NULL,
+        message_template TEXT NOT NULL,
+        public_reply_template TEXT NOT NULL,
+        is_active INTEGER DEFAULT 1,
+        trigger_count INTEGER DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO lead_magnet_triggers_v2 (id, user_id, keyword, resource_name, resource_url, message_template, public_reply_template, is_active, trigger_count, created_at)
+      SELECT id, COALESCE(user_id, '${DEFAULT_OWNER_USER_ID}'), keyword, resource_name, resource_url, message_template, public_reply_template, is_active, trigger_count, created_at FROM lead_magnet_triggers;
+      DROP TABLE lead_magnet_triggers;
+      ALTER TABLE lead_magnet_triggers_v2 RENAME TO lead_magnet_triggers;
+      CREATE INDEX IF NOT EXISTS idx_lead_magnet_user_kw ON lead_magnet_triggers(user_id, keyword);
+      COMMIT;
+    `);
+  }
+} catch (trigMigErr) {
+  console.warn('[Database] lead_magnet_triggers migration notice:', trigMigErr);
+}
+
+// Seed or sync primary owner user in users table
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, Buffer.from(salt, 'hex'), 32, { N: 16384, r: 8, p: 1 }).toString('hex');
+  return `scrypt$16384$8$1$${salt}$${hash}`;
+}
+
+export function verifyPasswordHash(password: string, encodedHash: string): boolean {
+  const parts = String(encodedHash || '').split('$');
+  if (parts.length !== 6 || parts[0] !== 'scrypt') return false;
+  const [, nText, rText, pText, saltHex, hashHex] = parts;
+  const N = Number(nText);
+  const r = Number(rText);
+  const p = Number(pText);
+  if (!Number.isInteger(N) || !Number.isInteger(r) || !Number.isInteger(p) || N < 16384 || r < 8 || p < 1) return false;
+  try {
+    const salt = Buffer.from(saltHex, 'hex');
+    const expected = Buffer.from(hashHex, 'hex');
+    const actual = crypto.scryptSync(password, salt, expected.length, { N, r, p });
+    return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+  } catch {
+    return false;
+  }
+}
+
+try {
+  const ownerEmail = (process.env.TEXVIC_OWNER_EMAIL || 'owner@texvic.tech').trim().toLowerCase();
+  const envOwnerHash = (process.env.TEXVIC_OWNER_PASSWORD_HASH || '').trim();
+  const envOwnerPlain = (process.env.TEXVIC_OWNER_PASSWORD || '').trim();
+  const ownerHash = envOwnerHash || (envOwnerPlain ? hashPassword(envOwnerPlain) : hashPassword(crypto.randomBytes(16).toString('hex')));
+  const existingOwner = db.prepare('SELECT id FROM users WHERE id = ?').get(DEFAULT_OWNER_USER_ID) as any;
+  const now = new Date().toISOString();
+  if (!existingOwner) {
+    db.prepare(`
+      INSERT INTO users (id, email, name, password_hash, role, created_at, updated_at)
+      VALUES (?, ?, 'Workspace Owner', ?, 'owner', ?, ?)
+    `).run(DEFAULT_OWNER_USER_ID, ownerEmail, ownerHash, now, now);
+  }
+} catch (ownerSeedErr) {
+  console.warn('[Database] Owner user seed notice:', ownerSeedErr);
+}
 
 // Seed Default Lead Magnet Keyword Triggers
 try {
@@ -612,43 +737,216 @@ if (existingTokenRow?.access_token && !String(existingTokenRow.access_token).sta
     .run(encryptSecret(String(existingTokenRow.access_token)));
 }
 
+export interface AppUser {
+  id: string;
+  email: string;
+  name: string;
+  role: 'owner' | 'user';
+  createdAt: string;
+}
+
+export function getUserById(userId: string): AppUser | null {
+  try {
+    const row = db.prepare('SELECT id, email, name, role, created_at FROM users WHERE id = ?').get(userId) as any;
+    if (!row) return null;
+    return {
+      id: row.id,
+      email: row.email,
+      name: row.name || row.email.split('@')[0],
+      role: row.role === 'owner' ? 'owner' : 'user',
+      createdAt: row.created_at
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Returns the currently active managed account, falling back to primary.
+ * Provisions isolated workspace defaults (autonomous config & placeholder) for a newly registered user.
+ * Never copies owner credentials or @theuntoldarch persona.
  */
-export function getActiveAccount(): any {
-  const active = db.prepare('SELECT * FROM account_connections WHERE is_active = 1 ORDER BY updated_at DESC LIMIT 1').get() as any;
+export function initializeUserWorkspace(userId: string, name?: string): void {
+  const now = new Date().toISOString();
+  const cfgId = `config_${userId}`;
+  const existingCfg = db.prepare('SELECT id FROM autonomous_config WHERE user_id = ? LIMIT 1').get(userId) as any;
+  if (!existingCfg) {
+    db.prepare(`
+      INSERT INTO autonomous_config (
+        id, user_id, enabled, interval_minutes, target_niche, current_stage,
+        last_run, next_run, strategy_feedback_json, format_preference, updated_at
+      ) VALUES (?, ?, 0, 720, ?, 'idle', null, null, ?, 'reels_only', ?)
+    `).run(
+      cfgId,
+      userId,
+      'Educational & Viral Short-Form Storytelling',
+      JSON.stringify({
+        topHookPattern: '3-Second Bold Curiosity Hook',
+        optimalPacing: 'Fast dynamic 2.5s visual cuts',
+        highRetentionAudioTempo: 'Crisp voiceover with subtle ambient bed',
+        bestPostingHourUtc: 12,
+        recommendedNicheKeywords: ['Creator Growth', 'Short-Form Video', 'High Retention'],
+        lastAnalyzedAt: now
+      }),
+      now
+    );
+  }
+}
+
+export function createUserAccount(input: { email: string; name?: string; password: string }): { success: boolean; user?: AppUser; error?: string } {
+  const email = String(input.email || '').trim().toLowerCase();
+  const password = String(input.password || '');
+  const displayName = String(input.name || email.split('@')[0] || 'Creator').trim().slice(0, 60);
+
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return { success: false, error: 'Please enter a valid email address.' };
+  }
+  if (password.length < 6) {
+    return { success: false, error: 'Password must be at least 6 characters long.' };
+  }
+
+  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email) as any;
+  if (existing) {
+    return { success: false, error: 'An account with this email already exists.' };
+  }
+
+  const userId = `user-${crypto.randomBytes(8).toString('hex')}`;
+  const now = new Date().toISOString();
+  const passwordHash = hashPassword(password);
+
+  db.prepare(`
+    INSERT INTO users (id, email, name, password_hash, role, created_at, updated_at)
+    VALUES (?, ?, ?, ?, 'user', ?, ?)
+  `).run(userId, email, displayName, passwordHash, now, now);
+
+  initializeUserWorkspace(userId, displayName);
+
+  return {
+    success: true,
+    user: { id: userId, email, name: displayName, role: 'user', createdAt: now }
+  };
+}
+
+export function authenticateUser(email: string, password: string): AppUser | null {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail || !password) return null;
+  const row = db.prepare('SELECT id, email, name, password_hash, role, created_at FROM users WHERE email = ?').get(cleanEmail) as any;
+  if (!row) return null;
+  if (!verifyPasswordHash(password, row.password_hash)) return null;
+  return {
+    id: row.id,
+    email: row.email,
+    name: row.name || row.email.split('@')[0],
+    role: row.role === 'owner' ? 'owner' : 'user',
+    createdAt: row.created_at
+  };
+}
+
+export function createUserSession(userId: string, ttlMs = 7 * 24 * 60 * 60 * 1000): string {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const now = new Date().toISOString();
+  const expiresAt = Date.now() + ttlMs;
+  db.prepare(`
+    INSERT INTO user_sessions (token_hash, user_id, expires_at, created_at)
+    VALUES (?, ?, ?, ?)
+  `).run(tokenHash, userId, expiresAt, now);
+  return token;
+}
+
+export function getSessionUser(token: string | undefined): AppUser | null {
+  if (!token) return null;
+  try {
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const row = db.prepare('SELECT user_id, expires_at FROM user_sessions WHERE token_hash = ?').get(tokenHash) as any;
+    if (!row) return null;
+    if (Number(row.expires_at) <= Date.now()) {
+      db.prepare('DELETE FROM user_sessions WHERE token_hash = ?').run(tokenHash);
+      return null;
+    }
+    return getUserById(row.user_id);
+  } catch {
+    return null;
+  }
+}
+
+export function deleteUserSession(token: string | undefined): void {
+  if (!token) return;
+  try {
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    db.prepare('DELETE FROM user_sessions WHERE token_hash = ?').run(tokenHash);
+  } catch {}
+}
+
+export function cleanupExpiredUserSessions(): void {
+  try {
+    db.prepare('DELETE FROM user_sessions WHERE expires_at <= ?').run(Date.now());
+  } catch {}
+}
+
+export function getAutonomousConfigForUser(userId = getCurrentUserId()): any {
+  let row = db.prepare('SELECT * FROM autonomous_config WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1').get(userId) as any;
+  if (!row && userId === DEFAULT_OWNER_USER_ID) {
+    row = db.prepare("SELECT * FROM autonomous_config WHERE id = 'default_config'").get() as any;
+  }
+  if (!row) {
+    initializeUserWorkspace(userId);
+    row = db.prepare('SELECT * FROM autonomous_config WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1').get(userId) as any;
+  }
+  return row || {};
+}
+
+/**
+ * Returns the currently active managed Instagram/primary account for the active tenant user.
+ */
+export function getActiveAccount(userId = getCurrentUserId()): any {
+  const active = db.prepare(
+    "SELECT * FROM account_connections WHERE user_id = ? AND platform = 'instagram' AND is_active = 1 ORDER BY updated_at DESC LIMIT 1"
+  ).get(userId) as any;
   if (active) return active;
-  return db.prepare("SELECT * FROM account_connections WHERE id = 'instagram_primary'").get() as any;
+
+  const anyIg = db.prepare(
+    "SELECT * FROM account_connections WHERE user_id = ? AND platform = 'instagram' ORDER BY is_connected DESC, updated_at DESC LIMIT 1"
+  ).get(userId) as any;
+  if (anyIg) return anyIg;
+
+  if (userId === DEFAULT_OWNER_USER_ID) {
+    return db.prepare("SELECT * FROM account_connections WHERE id = 'instagram_primary'").get() as any;
+  }
+  return null;
 }
 
 /**
- * Returns all managed accounts with decrypted metadata flags.
+ * Returns all managed Instagram accounts belonging to the current tenant user.
  */
-export function getAllAccounts(): any[] {
-  return db.prepare('SELECT id, platform, account_id, username, name, profile_picture_url, biography, followers_count, follows_count, media_count, is_connected, is_active, persona_json, updated_at FROM account_connections ORDER BY is_active DESC, updated_at DESC').all() as any[];
+export function getAllAccounts(userId = getCurrentUserId()): any[] {
+  return db.prepare(
+    "SELECT id, platform, account_id, username, name, profile_picture_url, biography, followers_count, follows_count, media_count, is_connected, is_active, persona_json, updated_at FROM account_connections WHERE user_id = ? AND platform = 'instagram' ORDER BY is_active DESC, updated_at DESC"
+  ).all(userId) as any[];
 }
 
 /**
- * Switches the active account in the workspace.
+ * Switches the active Instagram account within the current user's workspace.
  */
-export function switchActiveAccount(accountId: string): any {
-  db.prepare('UPDATE account_connections SET is_active = 0').run();
-  db.prepare('UPDATE account_connections SET is_active = 1, updated_at = ? WHERE id = ?').run(new Date().toISOString(), accountId);
-  return getActiveAccount();
+export function switchActiveAccount(accountId: string, userId = getCurrentUserId()): any {
+  const target = db.prepare('SELECT id FROM account_connections WHERE id = ? AND user_id = ?').get(accountId, userId) as any;
+  if (!target) return getActiveAccount(userId);
+  db.prepare("UPDATE account_connections SET is_active = 0 WHERE user_id = ? AND platform = 'instagram'").run(userId);
+  db.prepare('UPDATE account_connections SET is_active = 1, updated_at = ? WHERE id = ? AND user_id = ?').run(new Date().toISOString(), accountId, userId);
+  return getActiveAccount(userId);
 }
 
 /**
- * Updates the stored Content DNA persona for an account.
+ * Updates the stored Content DNA persona for a user-owned account.
  */
-export function updateAccountPersona(accountId: string, persona: any): void {
-  db.prepare('UPDATE account_connections SET persona_json = ?, updated_at = ? WHERE id = ?')
-    .run(JSON.stringify(persona), new Date().toISOString(), accountId);
+export function updateAccountPersona(accountId: string, persona: any, userId = getCurrentUserId()): void {
+  db.prepare('UPDATE account_connections SET persona_json = ?, updated_at = ? WHERE id = ? AND user_id = ?')
+    .run(JSON.stringify(persona), new Date().toISOString(), accountId, userId);
 }
 
 /**
  * Returns the currently active Facebook Page connection (from SQLite or .env fallback)
  */
-export function getFacebookPageConnection(): {
+export function getFacebookPageConnection(userId = getCurrentUserId()): {
   pageId: string;
   accessToken: string;
   isConnected: boolean;
@@ -656,7 +954,7 @@ export function getFacebookPageConnection(): {
   username?: string;
 } | null {
   try {
-    const dbRow = db.prepare("SELECT * FROM account_connections WHERE id = 'facebook_page' OR platform = 'facebook_page' LIMIT 1").get() as any;
+    const dbRow = db.prepare("SELECT * FROM account_connections WHERE user_id = ? AND platform = 'facebook_page' ORDER BY updated_at DESC LIMIT 1").get(userId) as any;
     if (dbRow && dbRow.is_connected && dbRow.access_token && dbRow.account_id) {
       let token = '';
       try {
@@ -676,29 +974,31 @@ export function getFacebookPageConnection(): {
     console.warn('[Database] getFacebookPageConnection query notice:', err);
   }
 
-  // Fallback to environment variables
-  const envPageId = process.env.FACEBOOK_PAGE_ID || '';
-  const envMetaFallback = (process.env.META_ACCESS_TOKEN && !process.env.META_ACCESS_TOKEN.startsWith('IG'))
-    ? process.env.META_ACCESS_TOKEN
-    : '';
-  const envToken = process.env.FACEBOOK_PAGE_ACCESS_TOKEN || process.env.FACEBOOK_ACCESS_TOKEN || envMetaFallback;
-  if (envPageId && envToken) {
-    return {
-      pageId: envPageId,
-      accessToken: envToken,
-      isConnected: true,
-      name: 'Facebook Page (.env)',
-      username: envPageId
-    };
+  // Fallback to environment variables ONLY for owner-primary
+  if (isOwnerUser(userId)) {
+    const envPageId = process.env.FACEBOOK_PAGE_ID || '';
+    const envMetaFallback = (process.env.META_ACCESS_TOKEN && !process.env.META_ACCESS_TOKEN.startsWith('IG'))
+      ? process.env.META_ACCESS_TOKEN
+      : '';
+    const envToken = process.env.FACEBOOK_PAGE_ACCESS_TOKEN || process.env.FACEBOOK_ACCESS_TOKEN || envMetaFallback;
+    if (envPageId && envToken) {
+      return {
+        pageId: envPageId,
+        accessToken: envToken,
+        isConnected: true,
+        name: 'Facebook Page (.env)',
+        username: envPageId
+      };
+    }
   }
 
   return null;
 }
 
 /**
- * Returns the currently active Facebook User Account connection (from SQLite or .env fallback)
+ * Returns the currently active Facebook User Account connection (scoped per tenant user)
  */
-export function getFacebookAccountConnection(): {
+export function getFacebookAccountConnection(userId = getCurrentUserId()): {
   userId: string;
   accessToken: string;
   isConnected: boolean;
@@ -706,7 +1006,7 @@ export function getFacebookAccountConnection(): {
   username?: string;
 } | null {
   try {
-    const dbRow = db.prepare("SELECT * FROM account_connections WHERE id = 'facebook_account' OR platform = 'facebook_account' LIMIT 1").get() as any;
+    const dbRow = db.prepare("SELECT * FROM account_connections WHERE user_id = ? AND platform = 'facebook_account' ORDER BY updated_at DESC LIMIT 1").get(userId) as any;
     if (dbRow && dbRow.is_connected && dbRow.access_token && dbRow.account_id) {
       let token = '';
       try {
@@ -726,27 +1026,29 @@ export function getFacebookAccountConnection(): {
     console.warn('[Database] getFacebookAccountConnection query notice:', err);
   }
 
-  // Fallback to environment variables
-  const envUserId = process.env.FACEBOOK_USER_ID || process.env.FACEBOOK_ACCOUNT_ID || '';
-  const envMetaUserFallback = (process.env.META_ACCESS_TOKEN && !process.env.META_ACCESS_TOKEN.startsWith('IG'))
-    ? process.env.META_ACCESS_TOKEN
-    : '';
-  const envToken = process.env.FACEBOOK_USER_ACCESS_TOKEN || process.env.FACEBOOK_ACCESS_TOKEN || envMetaUserFallback;
-  if (envUserId && envToken) {
-    return {
-      userId: envUserId,
-      accessToken: envToken,
-      isConnected: true,
-      name: 'Facebook Profile (.env)',
-      username: envUserId
-    };
+  // Fallback to environment variables ONLY for owner-primary
+  if (isOwnerUser(userId)) {
+    const envUserId = process.env.FACEBOOK_USER_ID || process.env.FACEBOOK_ACCOUNT_ID || '';
+    const envMetaUserFallback = (process.env.META_ACCESS_TOKEN && !process.env.META_ACCESS_TOKEN.startsWith('IG'))
+      ? process.env.META_ACCESS_TOKEN
+      : '';
+    const envToken = process.env.FACEBOOK_USER_ACCESS_TOKEN || process.env.FACEBOOK_ACCESS_TOKEN || envMetaUserFallback;
+    if (envUserId && envToken) {
+      return {
+        userId: envUserId,
+        accessToken: envToken,
+        isConnected: true,
+        name: 'Facebook Profile (.env)',
+        username: envUserId
+      };
+    }
   }
 
   return null;
 }
 
 /**
- * Saves or updates a Facebook Page or Facebook User Account connection in SQLite
+ * Saves or updates a Facebook Page or Facebook User Account connection in SQLite (scoped per tenant user)
  */
 export function saveFacebookConnection(params: {
   target: 'page' | 'account';
@@ -754,17 +1056,19 @@ export function saveFacebookConnection(params: {
   name?: string;
   accessToken: string;
   username?: string;
-}): void {
-  const connectionId = params.target === 'page' ? 'facebook_page' : 'facebook_account';
-  const platform = params.target === 'page' ? 'facebook_page' : 'facebook_account';
+}, userId = getCurrentUserId()): void {
+  const baseKey = params.target === 'page' ? 'facebook_page' : 'facebook_account';
+  const connectionId = isOwnerUser(userId) ? baseKey : `${baseKey}_${userId}`;
+  const platform = baseKey;
   const now = new Date().toISOString();
 
   db.prepare(`
     INSERT INTO account_connections (
-      id, platform, account_id, username, name, profile_picture_url, biography,
+      id, user_id, platform, account_id, username, name, profile_picture_url, biography,
       followers_count, follows_count, media_count, access_token, is_connected, updated_at
-    ) VALUES (?, ?, ?, ?, ?, '', '', 0, 0, 0, ?, 1, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, '', '', 0, 0, 0, ?, 1, ?)
     ON CONFLICT(id) DO UPDATE SET
+      user_id = excluded.user_id,
       account_id = excluded.account_id,
       username = excluded.username,
       name = excluded.name,
@@ -773,6 +1077,7 @@ export function saveFacebookConnection(params: {
       updated_at = excluded.updated_at
   `).run(
     connectionId,
+    userId,
     platform,
     params.id,
     params.username || params.name || params.id,
@@ -783,21 +1088,21 @@ export function saveFacebookConnection(params: {
 }
 
 /**
- * Disconnects a Facebook Page or Facebook User Account connection
+ * Disconnects a Facebook Page or Facebook User Account connection for the current user
  */
-export function disconnectFacebookConnection(target: 'page' | 'account'): void {
-  const connectionId = target === 'page' ? 'facebook_page' : 'facebook_account';
+export function disconnectFacebookConnection(target: 'page' | 'account', userId = getCurrentUserId()): void {
+  const platform = target === 'page' ? 'facebook_page' : 'facebook_account';
   db.prepare(`
     UPDATE account_connections
     SET is_connected = 0, access_token = '', updated_at = ?
-    WHERE id = ?
-  `).run(new Date().toISOString(), connectionId);
+    WHERE user_id = ? AND platform = ?
+  `).run(new Date().toISOString(), userId, platform);
 }
 
 /**
  * Returns the currently active YouTube connection (from SQLite or .env fallback)
  */
-export function getYouTubeConnection(): {
+export function getYouTubeConnection(userId = getCurrentUserId()): {
   channelId: string;
   title: string;
   customUrl?: string;
@@ -808,7 +1113,7 @@ export function getYouTubeConnection(): {
   defaultPrivacy?: 'public' | 'unlisted' | 'private';
 } | null {
   try {
-    const dbRow = db.prepare("SELECT * FROM account_connections WHERE id = 'youtube_primary' OR (platform = 'youtube' AND id != 'youtube_app_credentials') LIMIT 1").get() as any;
+    const dbRow = db.prepare("SELECT * FROM account_connections WHERE user_id = ? AND platform = 'youtube' ORDER BY updated_at DESC LIMIT 1").get(userId) as any;
     if (dbRow && dbRow.is_connected && dbRow.access_token) {
       let token = '';
       try { token = decryptSecret(dbRow.access_token); } catch { token = String(dbRow.access_token); }
@@ -834,8 +1139,8 @@ export function getYouTubeConnection(): {
     console.warn('[Database] getYouTubeConnection notice:', err);
   }
 
-  // Fallback to environment variables
-  if (process.env.YOUTUBE_REFRESH_TOKEN || process.env.YOUTUBE_ACCESS_TOKEN) {
+  // Fallback to environment variables ONLY for owner-primary
+  if (isOwnerUser(userId) && (process.env.YOUTUBE_REFRESH_TOKEN || process.env.YOUTUBE_ACCESS_TOKEN)) {
     return {
       channelId: process.env.YOUTUBE_CHANNEL_ID || '',
       title: 'YouTube Channel (.env)',
@@ -851,7 +1156,7 @@ export function getYouTubeConnection(): {
 }
 
 /**
- * Saves or updates YouTube Channel credentials in SQLite
+ * Saves or updates YouTube Channel credentials in SQLite (scoped per tenant user)
  */
 export function saveYouTubeConnection(params: {
   channelId: string;
@@ -861,17 +1166,19 @@ export function saveYouTubeConnection(params: {
   refreshToken?: string;
   subscriberCount?: number;
   defaultPrivacy?: 'public' | 'unlisted' | 'private';
-}): void {
+}, userId = getCurrentUserId()): void {
   const now = new Date().toISOString();
   const settings = JSON.stringify({ defaultPrivacy: params.defaultPrivacy || 'public' });
+  const connId = isOwnerUser(userId) ? 'youtube_primary' : `youtube_${userId}`;
 
   db.prepare(`
     INSERT INTO account_connections (
-      id, platform, account_id, username, name, profile_picture_url, biography,
+      id, user_id, platform, account_id, username, name, profile_picture_url, biography,
       followers_count, follows_count, media_count, access_token, refresh_token,
       settings_json, is_connected, updated_at
-    ) VALUES ('youtube_primary', 'youtube', ?, ?, ?, '', '', ?, 0, 0, ?, ?, ?, 1, ?)
+    ) VALUES (?, ?, 'youtube', ?, ?, ?, '', '', ?, 0, 0, ?, ?, ?, 1, ?)
     ON CONFLICT(id) DO UPDATE SET
+      user_id = excluded.user_id,
       account_id = excluded.account_id,
       username = excluded.username,
       name = excluded.name,
@@ -882,6 +1189,8 @@ export function saveYouTubeConnection(params: {
       is_connected = 1,
       updated_at = excluded.updated_at
   `).run(
+    connId,
+    userId,
     params.channelId,
     params.customUrl || params.title,
     params.title,
@@ -894,26 +1203,26 @@ export function saveYouTubeConnection(params: {
 }
 
 /**
- * Disconnects YouTube Channel connection
+ * Disconnects YouTube Channel connection for the active tenant user
  */
-export function disconnectYouTubeConnection(): void {
+export function disconnectYouTubeConnection(userId = getCurrentUserId()): void {
   db.prepare(`
     UPDATE account_connections
     SET is_connected = 0, access_token = '', refresh_token = '', updated_at = ?
-    WHERE id = 'youtube_primary' OR (platform = 'youtube' AND id != 'youtube_app_credentials')
-  `).run(new Date().toISOString());
+    WHERE user_id = ? AND platform = 'youtube'
+  `).run(new Date().toISOString(), userId);
 }
 
 /**
- * Returns Google OAuth App Client ID & Secret from SQLite or .env
+ * Returns Google OAuth App Client ID & Secret from user's saved credentials or server .env
  */
-export function getYouTubeAppCredentials(): {
+export function getYouTubeAppCredentials(userId = getCurrentUserId()): {
   clientId: string;
   clientSecret: string;
   isConfigured: boolean;
 } {
   try {
-    const row = db.prepare("SELECT account_id, access_token FROM account_connections WHERE id = 'youtube_app_credentials'").get() as any;
+    const row = db.prepare("SELECT account_id, access_token FROM account_connections WHERE user_id = ? AND platform = 'youtube_config' LIMIT 1").get(userId) as any;
     if (row && row.account_id) {
       let clientSecret = '';
       if (row.access_token) {
@@ -942,17 +1251,21 @@ export function getYouTubeAppCredentials(): {
 /**
  * Persists Google OAuth App Client ID & Secret into SQLite (AES-256-GCM encrypted)
  */
-export function saveYouTubeAppCredentials(clientId: string, clientSecret: string): void {
+export function saveYouTubeAppCredentials(clientId: string, clientSecret: string, userId = getCurrentUserId()): void {
   const now = new Date().toISOString();
+  const cfgId = isOwnerUser(userId) ? 'youtube_app_credentials' : `youtube_app_credentials_${userId}`;
   db.prepare(`
     INSERT INTO account_connections (
-      id, platform, account_id, username, name, access_token, refresh_token, settings_json, is_connected, updated_at
-    ) VALUES ('youtube_app_credentials', 'youtube_config', ?, 'Google OAuth App', 'YouTube App Credentials', ?, '', '', 1, ?)
+      id, user_id, platform, account_id, username, name, access_token, refresh_token, settings_json, is_connected, updated_at
+    ) VALUES (?, ?, 'youtube_config', ?, 'Google OAuth App', 'YouTube App Credentials', ?, '', '', 1, ?)
     ON CONFLICT(id) DO UPDATE SET
+      user_id = excluded.user_id,
       account_id = excluded.account_id,
       access_token = excluded.access_token,
       updated_at = excluded.updated_at
   `).run(
+    cfgId,
+    userId,
     clientId.trim(),
     clientSecret.trim() ? encryptSecret(clientSecret.trim()) : '',
     now
@@ -960,9 +1273,9 @@ export function saveYouTubeAppCredentials(clientId: string, clientSecret: string
 }
 
 /**
- * Returns the currently active TikTok connection (from SQLite or .env fallback)
+ * Returns the currently active TikTok connection (scoped per tenant user)
  */
-export function getTikTokConnection(): {
+export function getTikTokConnection(userId = getCurrentUserId()): {
   openId: string;
   username: string;
   displayName: string;
@@ -973,7 +1286,7 @@ export function getTikTokConnection(): {
   followerCount?: number;
 } | null {
   try {
-    const dbRow = db.prepare("SELECT * FROM account_connections WHERE id = 'tiktok_primary' OR (platform = 'tiktok' AND id != 'tiktok_app_credentials') LIMIT 1").get() as any;
+    const dbRow = db.prepare("SELECT * FROM account_connections WHERE user_id = ? AND platform = 'tiktok' ORDER BY updated_at DESC LIMIT 1").get(userId) as any;
     if (dbRow && dbRow.is_connected && dbRow.access_token) {
       let token = '';
       try { token = decryptSecret(dbRow.access_token); } catch { token = String(dbRow.access_token); }
@@ -997,8 +1310,8 @@ export function getTikTokConnection(): {
     console.warn('[Database] getTikTokConnection notice:', err);
   }
 
-  // Fallback to environment variables
-  if (process.env.TIKTOK_ACCESS_TOKEN || process.env.TIKTOK_REFRESH_TOKEN) {
+  // Fallback to environment variables ONLY for owner-primary
+  if (isOwnerUser(userId) && (process.env.TIKTOK_ACCESS_TOKEN || process.env.TIKTOK_REFRESH_TOKEN)) {
     return {
       openId: process.env.TIKTOK_OPEN_ID || '',
       username: process.env.TIKTOK_USERNAME || '@tiktok_creator',
@@ -1013,7 +1326,7 @@ export function getTikTokConnection(): {
 }
 
 /**
- * Saves or updates TikTok credentials in SQLite
+ * Saves or updates TikTok credentials in SQLite (scoped per tenant user)
  */
 export function saveTikTokConnection(params: {
   openId: string;
@@ -1023,16 +1336,18 @@ export function saveTikTokConnection(params: {
   accessToken: string;
   refreshToken?: string;
   followerCount?: number;
-}): void {
+}, userId = getCurrentUserId()): void {
   const now = new Date().toISOString();
+  const connId = isOwnerUser(userId) ? 'tiktok_primary' : `tiktok_${userId}`;
 
   db.prepare(`
     INSERT INTO account_connections (
-      id, platform, account_id, username, name, profile_picture_url, biography,
+      id, user_id, platform, account_id, username, name, profile_picture_url, biography,
       followers_count, follows_count, media_count, access_token, refresh_token,
       is_connected, updated_at
-    ) VALUES ('tiktok_primary', 'tiktok', ?, ?, ?, ?, '', ?, 0, 0, ?, ?, 1, ?)
+    ) VALUES (?, ?, 'tiktok', ?, ?, ?, ?, '', ?, 0, 0, ?, ?, 1, ?)
     ON CONFLICT(id) DO UPDATE SET
+      user_id = excluded.user_id,
       account_id = excluded.account_id,
       username = excluded.username,
       name = excluded.name,
@@ -1043,6 +1358,8 @@ export function saveTikTokConnection(params: {
       is_connected = 1,
       updated_at = excluded.updated_at
   `).run(
+    connId,
+    userId,
     params.openId,
     params.username || '@tiktok_creator',
     params.displayName || 'TikTok Creator',
@@ -1055,26 +1372,26 @@ export function saveTikTokConnection(params: {
 }
 
 /**
- * Disconnects TikTok connection
+ * Disconnects TikTok connection for the active tenant user
  */
-export function disconnectTikTokConnection(): void {
+export function disconnectTikTokConnection(userId = getCurrentUserId()): void {
   db.prepare(`
     UPDATE account_connections
     SET is_connected = 0, access_token = '', refresh_token = '', updated_at = ?
-    WHERE id = 'tiktok_primary' OR (platform = 'tiktok' AND id != 'tiktok_app_credentials')
-  `).run(new Date().toISOString());
+    WHERE user_id = ? AND platform = 'tiktok'
+  `).run(new Date().toISOString(), userId);
 }
 
 /**
- * Returns TikTok Developer App Client Key & Secret from SQLite or .env
+ * Returns TikTok Developer App Client Key & Secret from user's saved credentials or .env
  */
-export function getTikTokAppCredentials(): {
+export function getTikTokAppCredentials(userId = getCurrentUserId()): {
   clientKey: string;
   clientSecret: string;
   isConfigured: boolean;
 } {
   try {
-    const row = db.prepare("SELECT account_id, access_token FROM account_connections WHERE id = 'tiktok_app_credentials'").get() as any;
+    const row = db.prepare("SELECT account_id, access_token FROM account_connections WHERE user_id = ? AND platform = 'tiktok_config' LIMIT 1").get(userId) as any;
     if (row && row.account_id) {
       let clientSecret = '';
       if (row.access_token) {
@@ -1103,17 +1420,21 @@ export function getTikTokAppCredentials(): {
 /**
  * Persists TikTok Developer App Client Key & Secret into SQLite (AES-256-GCM encrypted)
  */
-export function saveTikTokAppCredentials(clientKey: string, clientSecret: string): void {
+export function saveTikTokAppCredentials(clientKey: string, clientSecret: string, userId = getCurrentUserId()): void {
   const now = new Date().toISOString();
+  const cfgId = isOwnerUser(userId) ? 'tiktok_app_credentials' : `tiktok_app_credentials_${userId}`;
   db.prepare(`
     INSERT INTO account_connections (
-      id, platform, account_id, username, name, access_token, refresh_token, settings_json, is_connected, updated_at
-    ) VALUES ('tiktok_app_credentials', 'tiktok_config', ?, 'TikTok App', 'TikTok App Credentials', ?, '', '', 1, ?)
+      id, user_id, platform, account_id, username, name, access_token, refresh_token, settings_json, is_connected, updated_at
+    ) VALUES (?, ?, 'tiktok_config', ?, 'TikTok App', 'TikTok App Credentials', ?, '', '', 1, ?)
     ON CONFLICT(id) DO UPDATE SET
+      user_id = excluded.user_id,
       account_id = excluded.account_id,
       access_token = excluded.access_token,
       updated_at = excluded.updated_at
   `).run(
+    cfgId,
+    userId,
     clientKey.trim(),
     clientSecret.trim() ? encryptSecret(clientSecret.trim()) : '',
     now
@@ -1132,25 +1453,25 @@ export interface LeadMagnetTrigger {
   created_at: string;
 }
 
-export function listLeadMagnetTriggers(): LeadMagnetTrigger[] {
+export function listLeadMagnetTriggers(userId = getCurrentUserId()): LeadMagnetTrigger[] {
   try {
-    return db.prepare('SELECT * FROM lead_magnet_triggers ORDER BY created_at ASC').all() as any[];
+    return db.prepare('SELECT * FROM lead_magnet_triggers WHERE user_id = ? ORDER BY created_at ASC').all(userId) as any[];
   } catch {
     return [];
   }
 }
 
-export function getLeadMagnetTriggerByKeyword(keyword: string): LeadMagnetTrigger | null {
+export function getLeadMagnetTriggerByKeyword(keyword: string, userId = getCurrentUserId()): LeadMagnetTrigger | null {
   try {
-    return (db.prepare('SELECT * FROM lead_magnet_triggers WHERE UPPER(keyword) = ? AND is_active = 1').get(keyword.trim().toUpperCase()) as any) || null;
+    return (db.prepare('SELECT * FROM lead_magnet_triggers WHERE user_id = ? AND UPPER(keyword) = ? AND is_active = 1').get(userId, keyword.trim().toUpperCase()) as any) || null;
   } catch {
     return null;
   }
 }
 
-export function findMatchingLeadTrigger(text: string): LeadMagnetTrigger | null {
+export function findMatchingLeadTrigger(text: string, userId = getCurrentUserId()): LeadMagnetTrigger | null {
   try {
-    const triggers = db.prepare('SELECT * FROM lead_magnet_triggers WHERE is_active = 1').all() as unknown as LeadMagnetTrigger[];
+    const triggers = db.prepare('SELECT * FROM lead_magnet_triggers WHERE user_id = ? AND is_active = 1').all(userId) as unknown as LeadMagnetTrigger[];
     const cleaned = String(text || '').trim();
 
     // 1. High-priority check for interactive poll votes (e.g. "A", "B", "Vote A", "Option A", "Team B", "1", "2")
@@ -1164,10 +1485,9 @@ export function findMatchingLeadTrigger(text: string): LeadMagnetTrigger | null 
       if (voteTrigger) return voteTrigger;
     }
 
-    // 2. Keyword matching for multi-character triggers (CAD, ARCHIVE, SOLVE, BLUEPRINT, PRESET)
+    // 2. Keyword matching for multi-character triggers
     for (const t of triggers) {
       const kw = t.keyword.toUpperCase();
-      // Skip single letters to avoid matching random words like "A good story"
       if (kw === 'A' || kw === 'B') continue;
 
       const regex = new RegExp(`\\b${t.keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
@@ -1181,13 +1501,13 @@ export function findMatchingLeadTrigger(text: string): LeadMagnetTrigger | null 
   }
 }
 
-export function saveLeadMagnetTrigger(data: Partial<LeadMagnetTrigger>): LeadMagnetTrigger {
-  const id = data.id || `trig-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+export function saveLeadMagnetTrigger(data: Partial<LeadMagnetTrigger>, userId = getCurrentUserId()): LeadMagnetTrigger {
+  const id = data.id || `trig-${userId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const now = new Date().toISOString();
   db.prepare(`
     INSERT INTO lead_magnet_triggers (
-      id, keyword, resource_name, resource_url, message_template, public_reply_template, is_active, trigger_count, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, user_id, keyword, resource_name, resource_url, message_template, public_reply_template, is_active, trigger_count, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       keyword = excluded.keyword,
       resource_name = excluded.resource_name,
@@ -1197,21 +1517,22 @@ export function saveLeadMagnetTrigger(data: Partial<LeadMagnetTrigger>): LeadMag
       is_active = excluded.is_active
   `).run(
     id,
+    userId,
     String(data.keyword || '').toUpperCase().trim(),
     String(data.resource_name || 'Free Resource Pack'),
-    String(data.resource_url || 'https://texvic.ai/blueprints'),
-    String(data.message_template || 'Here is your link: https://texvic.ai/blueprints'),
+    String(data.resource_url || 'https://texvic.ai/resources'),
+    String(data.message_template || 'Here is your requested link!'),
     String(data.public_reply_template || 'Sent to your DMs! Check your requests folder.'),
     data.is_active !== undefined ? (data.is_active ? 1 : 0) : 1,
     data.trigger_count || 0,
     data.created_at || now
   );
-  return db.prepare('SELECT * FROM lead_magnet_triggers WHERE id = ?').get(id) as unknown as LeadMagnetTrigger;
+  return db.prepare('SELECT * FROM lead_magnet_triggers WHERE id = ? AND user_id = ?').get(id, userId) as unknown as LeadMagnetTrigger;
 }
 
-export function deleteLeadMagnetTrigger(id: string): boolean {
+export function deleteLeadMagnetTrigger(id: string, userId = getCurrentUserId()): boolean {
   try {
-    db.prepare('DELETE FROM lead_magnet_triggers WHERE id = ?').run(id);
+    db.prepare('DELETE FROM lead_magnet_triggers WHERE id = ? AND user_id = ?').run(id, userId);
     return true;
   } catch {
     return false;
@@ -1231,15 +1552,16 @@ export function recordVisualUsage(data: {
   identifier: string;
   query?: string;
   reelId?: string;
-}): void {
+}, userId = getCurrentUserId()): void {
   try {
     const id = `vu-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const usedAt = new Date().toISOString();
     db.prepare(`
-      INSERT INTO visual_usage_history (id, asset_type, source, source_url, identifier, query, reel_id, used_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO visual_usage_history (id, user_id, asset_type, source, source_url, identifier, query, reel_id, used_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
+      userId,
       data.assetType,
       data.source,
       data.sourceUrl,
@@ -1253,20 +1575,20 @@ export function recordVisualUsage(data: {
   }
 }
 
-export function getRecentlyUsedVisualUrls(cooldownDays = 14): Set<string> {
+export function getRecentlyUsedVisualUrls(cooldownDays = 14, userId = getCurrentUserId()): Set<string> {
   try {
     const cutoff = new Date(Date.now() - cooldownDays * 24 * 60 * 60 * 1000).toISOString();
-    const rows = db.prepare('SELECT source_url FROM visual_usage_history WHERE used_at >= ?').all(cutoff) as any[];
+    const rows = db.prepare('SELECT source_url FROM visual_usage_history WHERE user_id = ? AND used_at >= ?').all(userId, cutoff) as any[];
     return new Set(rows.map(r => r.source_url).filter(Boolean));
   } catch {
     return new Set();
   }
 }
 
-export function getRecentlyUsedVisualIdentifiers(cooldownDays = 14): Set<string> {
+export function getRecentlyUsedVisualIdentifiers(cooldownDays = 14, userId = getCurrentUserId()): Set<string> {
   try {
     const cutoff = new Date(Date.now() - cooldownDays * 24 * 60 * 60 * 1000).toISOString();
-    const rows = db.prepare('SELECT identifier FROM visual_usage_history WHERE used_at >= ?').all(cutoff) as any[];
+    const rows = db.prepare('SELECT identifier FROM visual_usage_history WHERE user_id = ? AND used_at >= ?').all(userId, cutoff) as any[];
     return new Set(rows.map(r => r.identifier).filter(Boolean));
   } catch {
     return new Set();

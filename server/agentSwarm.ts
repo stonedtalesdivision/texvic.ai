@@ -1,8 +1,75 @@
-import { db } from './database.js';
+import { db, getActiveAccount } from './database.js';
+import { DEFAULT_OWNER_USER_ID, getCurrentUserId, isOwnerUser } from './requestContext.js';
 import { decryptSecret } from './tokenVault.js';
 import { postCommentToMedia, replyToInstagramComment } from './metaGraphApi.js';
 import { GoogleGenAI } from '@google/genai';
 import { getActivePersona } from './themePage.js';
+
+function getSentinelAgentId(userId: string = getCurrentUserId()): string {
+  return isOwnerUser(userId) ? 'agent_sentinel' : `agent_sentinel_${userId}`;
+}
+
+function ensureUserSwarmInitialized(userId: string = getCurrentUserId()) {
+  const existing = db.prepare('SELECT COUNT(*) as count FROM interaction_agents WHERE user_id = ?').get(userId) as any;
+  if (Number(existing?.count || 0) > 0) return;
+
+  const now = new Date().toISOString();
+  const persona = getActivePersona();
+  const brand = persona.brand || 'Creator Studio';
+  const handle = persona.handle || '@creator';
+  const niche = persona.niche || 'Viral Storytelling';
+  const sentinelId = getSentinelAgentId(userId);
+  const pulseId = isOwnerUser(userId) ? 'agent_pulse' : `agent_pulse_${userId}`;
+  const echoId = isOwnerUser(userId) ? 'agent_echo' : `agent_echo_${userId}`;
+
+  const insert = db.prepare(`
+    INSERT OR IGNORE INTO interaction_agents (
+      id, user_id, name, role, description, status, avatar_color,
+      target_hashtags_json, daily_limit, actions_today, total_actions,
+      last_active_at, config_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, 'paused', ?, ?, ?, 0, 0, NULL, ?, ?, ?)
+  `);
+
+  insert.run(
+    sentinelId,
+    userId,
+    'Agent Sentinel',
+    'Swarm Compliance Commander',
+    `Supervises autonomous engagement for ${handle} and audits compliance.`,
+    '#06b6d4',
+    JSON.stringify(['#growth', '#creators']),
+    100,
+    JSON.stringify({ isManager: true, missionDirective: `Ensure brand-safe growth for ${brand}` }),
+    now,
+    now
+  );
+  insert.run(
+    pulseId,
+    userId,
+    'Agent Pulse',
+    'Discussion & Hook Igniter',
+    `Generates engaging conversation starters aligned with ${niche}.`,
+    '#f59e0b',
+    JSON.stringify(['#reels', '#trending']),
+    25,
+    JSON.stringify({ preferredAction: 'like', missionDirective: `Spark curiosity in ${niche}` }),
+    now,
+    now
+  );
+  insert.run(
+    echoId,
+    userId,
+    'Agent Echo',
+    'Niche Community Specialist',
+    `Crafts authentic observations tailored to ${brand}'s audience.`,
+    '#8b5cf6',
+    JSON.stringify(['#community', '#explore']),
+    25,
+    JSON.stringify({ preferredAction: 'comment', missionDirective: `Build authentic community around ${niche}` }),
+    now,
+    now
+  );
+}
 
 export interface EngagementAgent {
   id: string;
@@ -126,7 +193,10 @@ export async function getLiveReelsPool(): Promise<TargetReelItem[]> {
 
 
 export function listAgents(): EngagementAgent[] {
-  const rows = db.prepare('SELECT * FROM interaction_agents ORDER BY created_at ASC').all() as any[];
+  const userId = getCurrentUserId();
+  ensureUserSwarmInitialized(userId);
+  const rows = db.prepare('SELECT * FROM interaction_agents WHERE user_id = ? ORDER BY created_at ASC').all(userId) as any[];
+  const sentinelId = getSentinelAgentId(userId);
   return rows.map(r => ({
     id: r.id,
     name: r.name,
@@ -140,15 +210,17 @@ export function listAgents(): EngagementAgent[] {
     totalActions: Number(r.total_actions || 0),
     lastActiveAt: r.last_active_at,
     config: (() => { try { return JSON.parse(r.config_json || '{}'); } catch { return {}; } })(),
-    isManager: r.id === 'agent_sentinel' || Boolean(r.config_json && r.config_json.includes('"isManager":true')),
+    isManager: r.id === sentinelId || r.id === 'agent_sentinel' || Boolean(r.config_json && r.config_json.includes('"isManager":true')),
     createdAt: r.created_at,
     updatedAt: r.updated_at
   }));
 }
 
 export function getAgent(id: string): EngagementAgent | null {
-  const r = db.prepare('SELECT * FROM interaction_agents WHERE id = ?').get(id) as any;
+  const userId = getCurrentUserId();
+  const r = db.prepare('SELECT * FROM interaction_agents WHERE id = ? AND user_id = ?').get(id, userId) as any;
   if (!r) return null;
+  const sentinelId = getSentinelAgentId(userId);
   return {
     id: r.id,
     name: r.name,
@@ -162,7 +234,7 @@ export function getAgent(id: string): EngagementAgent | null {
     totalActions: Number(r.total_actions || 0),
     lastActiveAt: r.last_active_at,
     config: (() => { try { return JSON.parse(r.config_json || '{}'); } catch { return {}; } })(),
-    isManager: r.id === 'agent_sentinel' || Boolean(r.config_json && r.config_json.includes('"isManager":true')),
+    isManager: r.id === sentinelId || r.id === 'agent_sentinel' || Boolean(r.config_json && r.config_json.includes('"isManager":true')),
     createdAt: r.created_at,
     updatedAt: r.updated_at
   };
@@ -237,25 +309,30 @@ export function createAgent(data: {
   dailyLimit?: number;
   config?: Record<string, any>;
 }): EngagementAgent {
+  const userId = getCurrentUserId();
+  const persona = getActivePersona();
+  const activeHandle = persona.handle || '@creator';
+  const sentinelId = getSentinelAgentId(userId);
   const baseId = `agent_${data.name.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
   const suffix = Math.random().toString(36).slice(2, 6);
   const id = `${baseId}_${suffix}`;
   const now = new Date().toISOString();
-  const hashtags = JSON.stringify(data.targetHashtags || ['#historicalmysteries', '#ancienthistory', '#unexplained', '#declassified']);
+  const hashtags = JSON.stringify(data.targetHashtags || ['#creators', '#community', '#viralreels']);
   const config = JSON.stringify({
-    tone: 'intriguing_historian',
-    missionDirective: data.config?.missionDirective || 'Engage mystery and documentary reels to grow @theuntoldarch community',
+    tone: 'authentic_creator',
+    missionDirective: data.config?.missionDirective || `Engage niche reels to grow ${activeHandle} community`,
     ...(data.config || {})
   });
 
   db.prepare(`
     INSERT INTO interaction_agents (
-      id, name, role, description, status, avatar_color,
+      id, user_id, name, role, description, status, avatar_color,
       target_hashtags_json, daily_limit, actions_today, total_actions,
       last_active_at, config_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, 0, 0, null, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, 0, 0, null, ?, ?, ?)
   `).run(
     id,
+    userId,
     data.name,
     data.role,
     data.description,
@@ -272,18 +349,22 @@ export function createAgent(data: {
   try {
     db.prepare(`
       INSERT INTO agent_activity_logs (
-        id, agent_id, action_type, target_media_id, target_media_url,
+        id, user_id, agent_id, action_type, target_media_id, target_media_url,
         target_author, target_caption, payload_text, status,
         manager_verdict, compliance_score, manager_notes, reviewed_by,
         details_json, created_at
-      ) VALUES (?, ?, 'solution', null, 'https://www.instagram.com/theuntoldarch/', '@theuntoldarch',
-        ?, ?, 'success', 'approved', 100, ?, 'agent_sentinel', ?, ?)
+      ) VALUES (?, ?, ?, 'solution', null, ?, ?,
+        ?, ?, 'success', 'approved', 100, ?, ?, ?, ?)
     `).run(
       logId,
-      'agent_sentinel',
+      userId,
+      sentinelId,
+      `https://www.instagram.com/${activeHandle.replace(/^@/, '')}/`,
+      activeHandle,
       `Sentinel Commissioned New Agent: ${data.name}`,
-      `Agent Sentinel authorized deployment of ${data.name} (${data.role}) to expand @theuntoldarch reach.`,
+      `Agent Sentinel authorized deployment of ${data.name} (${data.role}) to expand ${activeHandle} reach.`,
       `Agent Sentinel approved operational authority for ${data.name}.`,
+      sentinelId,
       JSON.stringify({ createdAgentId: id, role: data.role }),
       now
     );
@@ -293,7 +374,9 @@ export function createAgent(data: {
 }
 
 export function deleteAgent(id: string): { success: boolean; message: string } {
-  if (id === 'agent_sentinel') {
+  const userId = getCurrentUserId();
+  const sentinelId = getSentinelAgentId(userId);
+  if (id === 'agent_sentinel' || id === sentinelId) {
     throw new Error('Agent Sentinel is the supreme swarm commander and cannot be deleted.');
   }
   const target = getAgent(id);
@@ -301,26 +384,31 @@ export function deleteAgent(id: string): { success: boolean; message: string } {
     throw new Error(`Agent with id "${id}" does not exist.`);
   }
 
-  db.prepare('DELETE FROM interaction_agents WHERE id = ?').run(id);
+  db.prepare('DELETE FROM interaction_agents WHERE id = ? AND user_id = ?').run(id, userId);
 
-  // Sentinel logs decommission in the activity ledger
+  const persona = getActivePersona();
+  const activeHandle = persona.handle || '@creator';
   const now = new Date().toISOString();
   const logId = `sentinel-del-${Date.now()}`;
   try {
     db.prepare(`
       INSERT INTO agent_activity_logs (
-        id, agent_id, action_type, target_media_id, target_media_url,
+        id, user_id, agent_id, action_type, target_media_id, target_media_url,
         target_author, target_caption, payload_text, status,
         manager_verdict, compliance_score, manager_notes, reviewed_by,
         details_json, created_at
-      ) VALUES (?, ?, 'solution', null, 'https://www.instagram.com/theuntoldarch/', '@theuntoldarch',
-        ?, ?, 'success', 'approved', 100, ?, 'agent_sentinel', ?, ?)
+      ) VALUES (?, ?, ?, 'solution', null, ?, ?,
+        ?, ?, 'success', 'approved', 100, ?, ?, ?, ?)
     `).run(
       logId,
-      'agent_sentinel',
+      userId,
+      sentinelId,
+      `https://www.instagram.com/${activeHandle.replace(/^@/, '')}/`,
+      activeHandle,
       `Sentinel Decommissioned Agent: ${target.name}`,
       `Agent Sentinel retired ${target.name} (${id}) from active swarm operations.`,
       `Decommission approved by Agent Sentinel.`,
+      sentinelId,
       JSON.stringify({ deletedAgentId: id, name: target.name }),
       now
     );
@@ -330,6 +418,7 @@ export function deleteAgent(id: string): { success: boolean; message: string } {
 }
 
 export function assignMissionToAgent(id: string, missionDirective: string): EngagementAgent {
+  const userId = getCurrentUserId();
   const current = getAgent(id);
   if (!current) throw new Error(`Agent not found: ${id}`);
   const now = new Date().toISOString();
@@ -337,17 +426,18 @@ export function assignMissionToAgent(id: string, missionDirective: string): Enga
   db.prepare(`
     UPDATE interaction_agents 
     SET config_json = ?, updated_at = ?
-    WHERE id = ?
-  `).run(JSON.stringify(updatedConfig), now, id);
+    WHERE id = ? AND user_id = ?
+  `).run(JSON.stringify(updatedConfig), now, id, userId);
 
   return getAgent(id)!;
 }
 
 export function getActivityLogs(limit = 40, agentId?: string): AgentActivityLog[] {
-  let query = 'SELECT * FROM agent_activity_logs ';
-  const params: any[] = [];
+  const userId = getCurrentUserId();
+  let query = 'SELECT * FROM agent_activity_logs WHERE user_id = ? ';
+  const params: any[] = [userId];
   if (agentId) {
-    query += 'WHERE agent_id = ? ';
+    query += 'AND agent_id = ? ';
     params.push(agentId);
   }
   query += 'ORDER BY created_at DESC LIMIT ?';
@@ -778,11 +868,14 @@ export async function superviseAndAuditAction(
 }
 
 export function getManagerAuditSummary() {
-  const manager = getAgent('agent_sentinel');
-  const totalAudited = db.prepare('SELECT COUNT(*) as count FROM agent_activity_logs').get() as any;
-  const approvedCount = db.prepare(`SELECT COUNT(*) as count FROM agent_activity_logs WHERE manager_verdict = 'approved'`).get() as any;
-  const vetoedCount = db.prepare(`SELECT COUNT(*) as count FROM agent_activity_logs WHERE manager_verdict = 'vetoed'`).get() as any;
-  const avgScoreRow = db.prepare('SELECT AVG(compliance_score) as avgScore FROM agent_activity_logs').get() as any;
+  const userId = getCurrentUserId();
+  ensureUserSwarmInitialized(userId);
+  const sentinelId = getSentinelAgentId(userId);
+  const manager = getAgent(sentinelId) || getAgent('agent_sentinel');
+  const totalAudited = db.prepare('SELECT COUNT(*) as count FROM agent_activity_logs WHERE user_id = ?').get(userId) as any;
+  const approvedCount = db.prepare(`SELECT COUNT(*) as count FROM agent_activity_logs WHERE user_id = ? AND manager_verdict = 'approved'`).get(userId) as any;
+  const vetoedCount = db.prepare(`SELECT COUNT(*) as count FROM agent_activity_logs WHERE user_id = ? AND manager_verdict = 'vetoed'`).get(userId) as any;
+  const avgScoreRow = db.prepare('SELECT AVG(compliance_score) as avgScore FROM agent_activity_logs WHERE user_id = ?').get(userId) as any;
 
   return {
     manager,
@@ -859,11 +952,13 @@ Requirements:
 
 // Execute single interaction action for a specific agent
 export async function executeAgentAction(agentId: string): Promise<AgentActivityLog | null> {
+  const userId = getCurrentUserId();
+  const sentinelId = getSentinelAgentId(userId);
   const agent = getAgent(agentId);
   if (!agent || agent.status !== 'active') return null;
 
   // Agent Sentinel is the supervisor and manager, directs swarm but does not post directly
-  if (agent.id === 'agent_sentinel') {
+  if (agent.isManager || agent.id === 'agent_sentinel' || agent.id === sentinelId) {
     return null;
   }
 
@@ -882,15 +977,15 @@ export async function executeAgentAction(agentId: string): Promise<AgentActivity
   let actionType: 'like' | 'comment' | 'solution' = 'comment';
   let payloadText: string | undefined = undefined;
 
-  const account = db.prepare('SELECT account_id, access_token, is_connected FROM account_connections WHERE id = ?').get('instagram_primary') as any;
+  const account = getActiveAccount(userId);
   const token = account?.access_token ? decryptSecret(account.access_token) : null;
 
-  if (agent.id === 'agent_pulse') {
+  if (agent.id === 'agent_pulse' || agent.id.startsWith('agent_pulse_')) {
     // Agent Pulse: Viral Debate & Engagement Igniter
     actionType = 'like';
     payloadText = await generateEngagementPrompt(target.niche, target.caption);
     console.info(`[Agent Pulse] Generating viral debate discussion prompt for reel: ${target.url}`);
-  } else if (agent.id === 'agent_echo') {
+  } else if (agent.id === 'agent_echo' || agent.id.startsWith('agent_echo_')) {
     // Agent Echo: Mystery & Archival Conversationalist
     actionType = 'comment';
     payloadText = await generateAgentComment(target.niche, target.caption, agent.config?.tone);
@@ -926,15 +1021,15 @@ export async function executeAgentAction(agentId: string): Promise<AgentActivity
     // Log the vetoed violation in the ledger for full transparency
     db.prepare(`
       INSERT INTO agent_activity_logs (
-        id, agent_id, action_type, target_media_id, target_media_url,
+        id, user_id, agent_id, action_type, target_media_id, target_media_url,
         target_author, target_caption, payload_text, status,
         manager_verdict, compliance_score, manager_notes, reviewed_by,
         details_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      logId, agent.id, actionType, target.id, target.url,
+      logId, userId, agent.id, actionType, target.id, target.url,
       target.author, target.caption, payloadText || null, 'vetoed_by_manager',
-      audit.verdict, audit.complianceScore, audit.notes, audit.reviewedBy,
+      audit.verdict, audit.complianceScore, audit.notes, sentinelId,
       JSON.stringify({ niche: target.niche, blockedReason: audit.notes }),
       now
     );
@@ -943,8 +1038,8 @@ export async function executeAgentAction(agentId: string): Promise<AgentActivity
     db.prepare(`
       UPDATE interaction_agents 
       SET actions_today = actions_today + 1, total_actions = total_actions + 1, last_active_at = ?, updated_at = ?
-      WHERE id = 'agent_sentinel'
-    `).run(now, now);
+      WHERE id = ? AND user_id = ?
+    `).run(now, now, sentinelId, userId);
 
     return {
       id: logId,
@@ -986,15 +1081,15 @@ export async function executeAgentAction(agentId: string): Promise<AgentActivity
   // Record verified log in database
   db.prepare(`
     INSERT INTO agent_activity_logs (
-      id, agent_id, action_type, target_media_id, target_media_url,
+      id, user_id, agent_id, action_type, target_media_id, target_media_url,
       target_author, target_caption, payload_text, status,
       manager_verdict, compliance_score, manager_notes, reviewed_by,
       details_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
-    logId, agent.id, actionType, target.id, target.url,
+    logId, userId, agent.id, actionType, target.id, target.url,
     target.author, target.caption, payloadText || null, status,
-    audit.verdict, audit.complianceScore, audit.notes, audit.reviewedBy,
+    audit.verdict, audit.complianceScore, audit.notes, sentinelId,
     JSON.stringify({ 
       niche: target.niche, 
       mediaId: target.id,
@@ -1010,15 +1105,15 @@ export async function executeAgentAction(agentId: string): Promise<AgentActivity
   db.prepare(`
     UPDATE interaction_agents 
     SET actions_today = actions_today + 1, total_actions = total_actions + 1, last_active_at = ?, updated_at = ?
-    WHERE id = ?
-  `).run(now, now, agent.id);
+    WHERE id = ? AND user_id = ?
+  `).run(now, now, agent.id, userId);
 
   // Increment Manager Sentinel audited count
   db.prepare(`
     UPDATE interaction_agents 
     SET actions_today = actions_today + 1, total_actions = total_actions + 1, last_active_at = ?, updated_at = ?
-    WHERE id = 'agent_sentinel'
-  `).run(now, now);
+    WHERE id = ? AND user_id = ?
+  `).run(now, now, sentinelId, userId);
 
   return {
     id: logId,
@@ -1050,7 +1145,7 @@ export async function executeAgentAction(agentId: string): Promise<AgentActivity
 // Executes a full cycle across all currently active worker agents
 export async function executeSwarmCycle(): Promise<{ executed: number; logs: AgentActivityLog[] }> {
   // Only execute worker agents (exclude supervisor Agent Sentinel)
-  const agents = listAgents().filter(a => a.id !== 'agent_sentinel' && a.status === 'active' && a.actionsToday < a.dailyLimit);
+  const agents = listAgents().filter(a => !a.isManager && a.id !== 'agent_sentinel' && a.status === 'active' && a.actionsToday < a.dailyLimit);
   const logs: AgentActivityLog[] = [];
 
   for (const agent of agents) {
@@ -1103,7 +1198,7 @@ Your supreme powers as Sentinel:
 1. "create_agent": Spawn new specialized worker agents to execute targeted outreach, niche exploration, or community interaction.
 2. "delete_agent": Decommission underperforming or obsolete agents (you CANNOT delete agent_sentinel).
 3. "assign_mission": Assign or update mission directives, target hashtags, or daily limits for existing agents.
-4. Orchestrate swarm growth to attract followers and engagement for @theuntoldarch.
+4. Orchestrate swarm growth to attract followers and engagement for ${persona.handle || '@creator'}.
 
 Respond in JSON ONLY with this schema:
 {
@@ -1170,23 +1265,30 @@ Respond in JSON ONLY with this schema:
         }
       }
 
+      const userId = getCurrentUserId();
+      const activeHandle = persona.handle || '@creator';
+      const sentinelId = getSentinelAgentId(userId);
       const now = new Date().toISOString();
       const logId = `sentinel-dir-${Date.now()}`;
       try {
         db.prepare(`
           INSERT INTO agent_activity_logs (
-            id, agent_id, action_type, target_media_id, target_media_url,
+            id, user_id, agent_id, action_type, target_media_id, target_media_url,
             target_author, target_caption, payload_text, status,
             manager_verdict, compliance_score, manager_notes, reviewed_by,
             details_json, created_at
-          ) VALUES (?, ?, 'solution', null, 'https://www.instagram.com/theuntoldarch/', '@theuntoldarch',
-            ?, ?, 'success', 'approved', 100, ?, 'agent_sentinel', ?, ?)
+          ) VALUES (?, ?, ?, 'solution', null, ?, ?,
+            ?, ?, 'success', 'approved', 100, ?, ?, ?, ?)
         `).run(
           logId,
-          'agent_sentinel',
+          userId,
+          sentinelId,
+          `https://www.instagram.com/${activeHandle.replace(/^@/, '')}/`,
+          activeHandle,
           `Manual Directive: "${directive.slice(0, 90)}"`,
           parsed.responseMessage || 'Directive executed across swarm.',
           `Agent Sentinel deployed tactical re-alignment with ${actionsTaken.length} operational moves.`,
+          sentinelId,
           JSON.stringify({ plan: parsed.plan, actionsTaken, modifiedAgents }),
           now
         );

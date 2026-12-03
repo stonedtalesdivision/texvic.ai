@@ -30,8 +30,8 @@ export const AccountPersonaModal: React.FC<AccountPersonaModalProps> = ({
   // Editable fields
   const persona = account?.persona;
   const [isEditing, setIsEditing] = useState(false);
-  const [editBrand, setEditBrand] = useState(persona?.brand || account?.name || 'TEXVIC.Ai');
-  const [editHandle, setEditHandle] = useState(persona?.handle || account?.username || '@texvic_ai');
+  const [editBrand, setEditBrand] = useState(persona?.brand || account?.name || 'Creator Studio');
+  const [editHandle, setEditHandle] = useState(persona?.handle || account?.username || '@creator');
   const [editNiche, setEditNiche] = useState(persona?.niche || '');
   const [editAudience, setEditAudience] = useState(persona?.audience || '');
   const [editCta, setEditCta] = useState(persona?.defaultCta || '');
@@ -39,8 +39,8 @@ export const AccountPersonaModal: React.FC<AccountPersonaModalProps> = ({
 
   React.useEffect(() => {
     if (persona) {
-      setEditBrand(persona.brand || account?.name || 'TEXVIC.Ai');
-      setEditHandle(persona.handle || account?.username || '@texvic_ai');
+      setEditBrand(persona.brand || account?.name || 'Creator Studio');
+      setEditHandle(persona.handle || account?.username || '@creator');
       setEditNiche(persona.niche || '');
       setEditAudience(persona.audience || '');
       setEditCta(persona.defaultCta || '');
@@ -70,8 +70,8 @@ export const AccountPersonaModal: React.FC<AccountPersonaModalProps> = ({
     try {
       const updated: AccountPersona = {
         ...persona,
-        brand: editBrand.trim() || persona.brand || 'TEXVIC.Ai',
-        handle: editHandle.trim() || persona.handle || '@texvic_ai',
+        brand: editBrand.trim() || persona.brand || 'Creator Studio',
+        handle: editHandle.trim() || persona.handle || '@creator',
         niche: editNiche,
         audience: editAudience,
         defaultCta: editCta,
@@ -206,11 +206,11 @@ export const AccountPersonaModal: React.FC<AccountPersonaModalProps> = ({
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pb-3 border-b border-slate-800/80">
                       <div>
                         <span className="text-xs text-slate-400">Brand Display Name:</span>
-                        <h4 className="text-base font-bold text-white mt-0.5">{persona?.brand || account?.name || 'TEXVIC.Ai'}</h4>
+                        <h4 className="text-base font-bold text-white mt-0.5">{persona?.brand || account?.name || 'Creator Studio'}</h4>
                       </div>
                       <div>
                         <span className="text-xs text-slate-400">Instagram Handle:</span>
-                        <h4 className="text-base font-bold text-cyan-400 mt-0.5">{persona?.handle || account?.username || '@texvic_ai'}</h4>
+                        <h4 className="text-base font-bold text-cyan-400 mt-0.5">{persona?.handle || account?.username || '@creator'}</h4>
                       </div>
                     </div>
 
@@ -245,7 +245,7 @@ export const AccountPersonaModal: React.FC<AccountPersonaModalProps> = ({
                           type="text"
                           value={editHandle}
                           onChange={e => setEditHandle(e.target.value)}
-                          placeholder="e.g. @texvic_ai"
+                          placeholder="e.g. @yourhandle"
                           className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-cyan-300 text-sm focus:outline-none focus:border-cyan-400"
                         />
                       </div>

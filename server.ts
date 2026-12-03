@@ -14,6 +14,7 @@ import {
   getAllAccounts, 
   switchActiveAccount, 
   updateAccountPersona,
+  getAutonomousConfigForUser,
   listLeadMagnetTriggers,
   findMatchingLeadTrigger,
   saveLeadMagnetTrigger,
@@ -34,6 +35,12 @@ import {
   getTikTokAppCredentials,
   saveTikTokAppCredentials
 } from "./server/database.js";
+import {
+  DEFAULT_OWNER_USER_ID,
+  getCurrentUserId,
+  isOwnerUser,
+  runWithUserContext
+} from "./server/requestContext.js";
 import { 
   getMetaOAuthUrl, 
   exchangeCodeForLongLivedTokens, 
@@ -53,7 +60,7 @@ import {
 import { renderCarouselPostSlides } from "./server/carouselRenderer.js";
 import { learnAccountPersona } from "./server/accountPersonaEngine.js";
 import { encryptSecret, decryptSecret } from "./server/tokenVault.js";
-import { ownerAuthMiddleware, ownerAuthRoutes, startAuthMaintenance, hasValidSession, constantTimeStringEqual, isAuthorizedAdminRequest } from "./server/accessGate.js";
+import { ownerAuthMiddleware, ownerAuthRoutes, startAuthMaintenance, hasValidSession, getAuthenticatedSessionUser, constantTimeStringEqual, isAuthorizedAdminRequest } from "./server/accessGate.js";
 import { THEME_PAGE_PROFILE, getActivePersona, buildThemeResearchContext, selectDynamicVertical, CONTENT_VERTICALS, type ContentVertical } from "./server/themePage.js";
 import { createVideoJob, getVideoJob, listVideoJobs, claimNextVideoJob, saveVideoOutput, updateVideoJob, verifyVideoWorkerToken, getVideoWorkerContract, verifyMediaSignature } from "./server/videoEngine.js";
 import multer from "multer";
@@ -181,17 +188,18 @@ const PORT = Number(process.env.PORT || 3000);
 const execFileAsync = promisify(execFile);
 // ── SHARED HELPERS ──────────────────────────────────────────────────────────
 
-/** Returns the oldest reel that is queued for publishing but not yet published. */
-function getNextQueuedReel(): any {
+/** Returns the oldest reel for the current user that is queued for publishing but not yet published. */
+function getNextQueuedReel(userId: string = getCurrentUserId()): any {
   return db.prepare(`
     SELECT * FROM reels
-    WHERE status = 'publish_queued'
+    WHERE user_id = ?
+      AND status = 'publish_queued'
       AND ig_media_id IS NULL
       AND status != 'published'
       AND status != 'publishing'
       AND status != 'draft'
     ORDER BY created_at ASC LIMIT 1
-  `).get();
+  `).get(userId);
 }
 
 
@@ -248,10 +256,16 @@ app.use((req, res, next) => {
   ownerAuthMiddleware(req, res, next);
 });
 
-// Instagram Auto-Connection Guard: Ensures Instagram credentials stay alive and can auto-heal from environment variables
+// Instagram Auto-Connection Guard: Ensures Instagram credentials stay alive (and can auto-heal owner from env vars)
 async function ensureInstagramConnected(accountParam?: any): Promise<any> {
-  let account = accountParam || (db.prepare('SELECT * FROM account_connections WHERE id = ?').get('instagram_primary') as any);
+  const userId = accountParam?.user_id || getCurrentUserId();
+  let account = accountParam || getActiveAccount(userId);
   if (account?.is_connected && account?.access_token && account?.account_id) {
+    return account;
+  }
+
+  // Only the workspace owner may inherit server-level .env Meta credentials
+  if (!isOwnerUser(userId)) {
     return account;
   }
 
@@ -266,12 +280,13 @@ async function ensureInstagramConnected(accountParam?: any): Promise<any> {
         const p = liveProfile.data;
         const resolvedAccId = envAccountId || p.id;
         const now = new Date().toISOString();
+        const targetId = account?.id || 'instagram_primary';
         db.prepare(`
           UPDATE account_connections
           SET account_id = ?, username = ?, name = ?, profile_picture_url = ?, biography = ?,
               followers_count = ?, follows_count = ?, media_count = ?, access_token = ?,
               is_connected = 1, updated_at = ?
-          WHERE id = 'instagram_primary'
+          WHERE id = ? AND user_id = ?
         `).run(
           resolvedAccId,
           p.username,
@@ -282,9 +297,11 @@ async function ensureInstagramConnected(accountParam?: any): Promise<any> {
           p.follows_count,
           p.media_count,
           encryptSecret(envToken),
-          now
+          now,
+          targetId,
+          userId
         );
-        account = db.prepare('SELECT * FROM account_connections WHERE id = ?').get('instagram_primary') as any;
+        account = db.prepare('SELECT * FROM account_connections WHERE id = ? AND user_id = ?').get(targetId, userId) as any;
         console.log(`[Instagram Connection Guard] Auto-connected @${p.username} from environment variables.`);
         return account;
       } else {
@@ -298,10 +315,15 @@ async function ensureInstagramConnected(accountParam?: any): Promise<any> {
   return account;
 }
 
-// Auto-heal / discover Facebook Page connection from environment variables or active token
+// Auto-heal / discover Facebook Page connection from environment variables (owner only)
 async function ensureFacebookPageConnected() {
+  const userId = getCurrentUserId();
   let conn = getFacebookPageConnection();
   if (conn?.isConnected && conn.pageId && conn.accessToken) {
+    return conn;
+  }
+
+  if (!isOwnerUser(userId)) {
     return conn;
   }
 
@@ -335,7 +357,8 @@ async function ensureFacebookPageConnected() {
 // Health check endpoint for uptime and deployment monitoring
 app.get("/api/health", async (req, res) => {
   try {
-    let account = db.prepare('SELECT username, account_id, is_connected FROM account_connections WHERE id = ?').get('instagram_primary') as any;
+    const userId = getCurrentUserId();
+    let account = getActiveAccount(userId);
 
     const hasMutatingAction = 
       req.query.trigger_cycle === '1' ||
@@ -352,7 +375,7 @@ app.get("/api/health", async (req, res) => {
       });
     }
 
-    if (!account?.is_connected && (process.env.META_ACCESS_TOKEN || req.query.sync_instagram === '1')) {
+    if (!account?.is_connected && isOwnerUser(userId) && (process.env.META_ACCESS_TOKEN || req.query.sync_instagram === '1')) {
       const ensured = await ensureInstagramConnected();
       if (ensured?.is_connected) {
         account = ensured;
@@ -360,9 +383,9 @@ app.get("/api/health", async (req, res) => {
     }
 
     const fbConn = getFacebookPageConnection();
-    const config = db.prepare('SELECT enabled, interval_minutes, current_stage, next_run, last_run FROM autonomous_config WHERE id = ?').get('default_config') as any;
-    const recentReels = db.prepare('SELECT id, title, status, ig_media_id, fb_video_id, fb_status, created_at FROM reels ORDER BY created_at DESC LIMIT 3').all();
-    const lastLog = db.prepare('SELECT timestamp, topic_researched, status FROM autonomous_logs ORDER BY timestamp DESC LIMIT 1').get() as any;
+    const config = getAutonomousConfigForUser(userId) as any;
+    const recentReels = db.prepare('SELECT id, title, status, ig_media_id, fb_video_id, fb_status, created_at FROM reels WHERE user_id = ? ORDER BY created_at DESC LIMIT 3').all(userId);
+    const lastLog = db.prepare('SELECT timestamp, topic_researched, status FROM autonomous_logs WHERE user_id = ? ORDER BY timestamp DESC LIMIT 1').get(userId) as any;
 
     let ttsDiagnostics: any = undefined;
     if (req.query.test_edge === '1') {
@@ -432,7 +455,7 @@ app.get("/api/health", async (req, res) => {
 
     if (req.query.trigger_cycle === '1') {
       console.log(`[Health API] Manual autonomous cycle triggered via query parameter.`);
-      const cycleOutput = await runAutonomous24x7Cycle();
+      const cycleOutput = await runAutonomous24x7Cycle(userId);
       return res.json({
         status: cycleOutput.success ? "cycle_succeeded" : "cycle_failed",
         cycleOutput,
@@ -450,7 +473,7 @@ app.get("/api/health", async (req, res) => {
           connected: Boolean(account?.is_connected),
           username: account?.username || null,
           accountId: account?.account_id ? `${String(account.account_id).slice(0, 5)}...` : null,
-          envConfigured: Boolean(process.env.META_ACCESS_TOKEN && process.env.INSTAGRAM_ACCOUNT_ID)
+          envConfigured: isOwnerUser(userId) ? Boolean(process.env.META_ACCESS_TOKEN && process.env.INSTAGRAM_ACCOUNT_ID) : false
         },
         facebook_page: {
           connected: Boolean(fbConn?.isConnected),
@@ -968,9 +991,10 @@ app.get("/api/video/jobs", (req, res) => {
 });
 
 app.post("/api/video/jobs", (req, res) => {
+  const userId = getCurrentUserId();
   const { reelId, prompt, provider } = req.body || {};
   if (!reelId || !prompt) return res.status(400).json({ success: false, error: "reelId and prompt are required." });
-  const reel = db.prepare("SELECT id FROM reels WHERE id = ?").get(String(reelId));
+  const reel = db.prepare("SELECT id FROM reels WHERE id = ? AND user_id = ?").get(String(reelId), userId);
   if (!reel) return res.status(404).json({ success: false, error: "Reel not found." });
   const job = createVideoJob({ reelId: String(reelId), prompt: String(prompt), provider: provider ? String(provider) : undefined });
   res.status(201).json({ success: true, job });
@@ -1014,40 +1038,63 @@ app.post("/api/video-worker/jobs/:id/output", express.raw({ type: ["video/mp4", 
 // 1. REAL INSTAGRAM OAUTH & META GRAPH API
 // ==========================================
 
-function generateOAuthState(): string {
+function generateOAuthState(userId: string = getCurrentUserId()): string {
   const secret = process.env.TOKEN_ENCRYPTION_KEY || 'texvic-oauth-secure-salt';
   const timestamp = Date.now().toString();
+  const encodedUid = Buffer.from(userId, 'utf8').toString('base64url');
   const nonce = crypto.randomBytes(16).toString('hex');
-  const payload = `${timestamp}:${nonce}`;
+  const payload = `${timestamp}:${encodedUid}:${nonce}`;
   const sig = crypto.createHmac('sha256', secret).update(payload).digest('hex');
   const token = `${payload}:${sig}`;
   oauthStates.set(token, Date.now() + OAUTH_STATE_TTL_MS);
   return token;
 }
 
-function validateOAuthState(state: string): boolean {
-  if (!state) return false;
+function validateOAuthState(state: string): { valid: boolean; userId?: string } {
+  if (!state) return { valid: false };
+  const parts = state.split(':');
+  let parsedUserId: string | undefined;
+  if (parts.length === 4) {
+    try {
+      parsedUserId = Buffer.from(parts[1], 'base64url').toString('utf8') || undefined;
+    } catch {}
+  }
+
   // 1. Direct in-memory map check
   const inMemoryExpiry = oauthStates.get(state);
   if (inMemoryExpiry) {
     oauthStates.delete(state);
-    if (inMemoryExpiry > Date.now()) return true;
+    if (inMemoryExpiry > Date.now()) {
+      return { valid: true, userId: parsedUserId };
+    }
   }
+
   // 2. Stateless HMAC validation fallback (survives container restarts)
   try {
-    const parts = state.split(':');
-    if (parts.length === 3) {
+    const secret = process.env.TOKEN_ENCRYPTION_KEY || 'texvic-oauth-secure-salt';
+    if (parts.length === 4) {
+      const [timestampStr, encodedUid, nonce, sig] = parts;
+      const timestamp = parseInt(timestampStr, 10);
+      if (isNaN(timestamp) || Date.now() - timestamp > OAUTH_STATE_TTL_MS || timestamp > Date.now() + 60000) {
+        return { valid: false };
+      }
+      const expectedSig = crypto.createHmac('sha256', secret).update(`${timestampStr}:${encodedUid}:${nonce}`).digest('hex');
+      if (sig.length === expectedSig.length && crypto.timingSafeEqual(Buffer.from(sig, 'hex'), Buffer.from(expectedSig, 'hex'))) {
+        return { valid: true, userId: parsedUserId };
+      }
+    } else if (parts.length === 3) {
       const [timestampStr, nonce, sig] = parts;
       const timestamp = parseInt(timestampStr, 10);
       if (isNaN(timestamp) || Date.now() - timestamp > OAUTH_STATE_TTL_MS || timestamp > Date.now() + 60000) {
-        return false;
+        return { valid: false };
       }
-      const secret = process.env.TOKEN_ENCRYPTION_KEY || 'texvic-oauth-secure-salt';
       const expectedSig = crypto.createHmac('sha256', secret).update(`${timestampStr}:${nonce}`).digest('hex');
-      return crypto.timingSafeEqual(Buffer.from(sig, 'hex'), Buffer.from(expectedSig, 'hex'));
+      if (sig.length === expectedSig.length && crypto.timingSafeEqual(Buffer.from(sig, 'hex'), Buffer.from(expectedSig, 'hex'))) {
+        return { valid: true, userId: DEFAULT_OWNER_USER_ID };
+      }
     }
   } catch {}
-  return false;
+  return { valid: false };
 }
 
 function getRedirectUri(req: express.Request): string {
@@ -1071,7 +1118,7 @@ app.get("/api/auth/instagram/url", (req, res) => {
   }
 
   const redirectUri = getRedirectUri(req);
-  const state = generateOAuthState();
+  const state = generateOAuthState(getCurrentUserId());
   const authUrl = getMetaOAuthUrl(clientId, redirectUri, state);
   res.json({ success: true, url: authUrl, redirectUri });
 });
@@ -1080,10 +1127,12 @@ app.get("/api/auth/instagram/url", (req, res) => {
 app.get(["/auth/instagram/callback", "/auth/instagram/callback/"], async (req, res) => {
   const { code, error, error_description, state } = req.query;
 
+  let oauthUserId = getAuthenticatedSessionUser(req)?.id || getCurrentUserId();
+
   if (!error) {
     const stateValue = String(state || "");
-    const isValid = validateOAuthState(stateValue);
-    if (!isValid) {
+    const stateCheck = validateOAuthState(stateValue);
+    if (!stateCheck.valid) {
       return res.status(400).send(`
         <!DOCTYPE html>
         <html>
@@ -1101,6 +1150,9 @@ app.get(["/auth/instagram/callback", "/auth/instagram/callback/"], async (req, r
           </body>
         </html>
       `);
+    }
+    if (stateCheck.userId) {
+      oauthUserId = stateCheck.userId;
     }
   }
 
@@ -1152,25 +1204,55 @@ app.get(["/auth/instagram/callback", "/auth/instagram/callback/"], async (req, r
     `);
   }
 
-  // Update SQLite database with real account credentials
-  const updateAccount = db.prepare(`
-    UPDATE account_connections 
-    SET account_id = ?, username = ?, name = ?, profile_picture_url = ?, access_token = ?, is_connected = 1, updated_at = ?
-    WHERE id = 'instagram_primary'
-  `);
+  await runWithUserContext(oauthUserId, async () => {
+    const activeAcc = getActiveAccount(oauthUserId);
+    const targetAccId = activeAcc?.id || (isOwnerUser(oauthUserId) ? 'instagram_primary' : `ig_${oauthUserId}`);
+    const accountUsername = tokenResult.instagramUsername ? `@${tokenResult.instagramUsername}` : '@instagram_creator';
+    const now = new Date().toISOString();
 
-  const accountUsername = tokenResult.instagramUsername ? `@${tokenResult.instagramUsername}` : '@instagram_creator';
-  updateAccount.run(
-    tokenResult.instagramAccountId || '',
-    accountUsername,
-    tokenResult.instagramName || 'Instagram Creator',
-    tokenResult.profilePictureUrl || '',
-    encryptSecret(tokenResult.longLivedAccessToken),
-    new Date().toISOString()
-  );
+    const updateRes = db.prepare(`
+      UPDATE account_connections 
+      SET account_id = ?, username = ?, name = ?, profile_picture_url = ?, access_token = ?, is_connected = 1, updated_at = ?
+      WHERE id = ? AND user_id = ?
+    `).run(
+      tokenResult.instagramAccountId || '',
+      accountUsername,
+      tokenResult.instagramName || 'Instagram Creator',
+      tokenResult.profilePictureUrl || '',
+      encryptSecret(tokenResult.longLivedAccessToken),
+      now,
+      targetAccId,
+      oauthUserId
+    );
 
-  // Enqueue immediate initial live insights sync job
-  enqueueJob('SYNC_INSTAGRAM_INSIGHTS', { initial: true });
+    if (updateRes.changes === 0) {
+      db.prepare(`
+        INSERT INTO account_connections (id, user_id, platform, account_id, username, name, profile_picture_url, access_token, is_connected, is_active, updated_at)
+        VALUES (?, ?, 'instagram', ?, ?, ?, ?, ?, 1, 1, ?)
+      `).run(
+        targetAccId,
+        oauthUserId,
+        tokenResult.instagramAccountId || '',
+        accountUsername,
+        tokenResult.instagramName || 'Instagram Creator',
+        tokenResult.profilePictureUrl || '',
+        encryptSecret(tokenResult.longLivedAccessToken),
+        now
+      );
+    }
+
+    // Wake up user's autonomous engine if waiting
+    db.prepare(`
+      UPDATE autonomous_config
+      SET current_stage = CASE WHEN current_stage = 'waiting_for_instagram' THEN 'idle' ELSE current_stage END,
+          next_run = CASE WHEN current_stage = 'waiting_for_instagram' THEN ? ELSE next_run END,
+          updated_at = ?
+      WHERE user_id = ?
+    `).run(now, now, oauthUserId);
+
+    // Enqueue immediate initial live insights sync job for this user
+    enqueueJob('SYNC_INSTAGRAM_INSIGHTS', { initial: true, userId: oauthUserId });
+  });
 
   const safeUsername = String(tokenResult.instagramUsername || 'Creator').replace(/['"\\]/g, '');
   const safeAccountId = String(tokenResult.instagramAccountId || '').replace(/['"\\]/g, '');
@@ -1231,19 +1313,19 @@ app.post("/api/auth/instagram/direct-token", rateLimiter(10, 60_000), async (req
     instagramAccountId = p.id;
   }
 
+  const userId = getCurrentUserId();
+  const activeAcc = getActiveAccount(userId);
+  const targetAccId = activeAcc?.id || (isOwnerUser(userId) ? 'instagram_primary' : `ig_${userId}`);
   const encToken = encryptSecret(metaAccessToken);
   const now = new Date().toISOString();
 
-  // Persist to SQLite primary account
-  const updateAccount = db.prepare(`
+  const updateRes = db.prepare(`
     UPDATE account_connections 
     SET account_id = ?, username = ?, name = ?, profile_picture_url = ?, biography = ?,
         followers_count = ?, follows_count = ?, media_count = ?, access_token = ?, 
         meta_app_id = NULL, meta_app_secret = NULL, is_connected = 1, updated_at = ?
-    WHERE id = 'instagram_primary'
-  `);
-
-  updateAccount.run(
+    WHERE id = ? AND user_id = ?
+  `).run(
     instagramAccountId,
     p.username,
     p.name,
@@ -1253,19 +1335,20 @@ app.post("/api/auth/instagram/direct-token", rateLimiter(10, 60_000), async (req
     p.follows_count,
     p.media_count,
     encToken,
-    now
+    now,
+    targetAccId,
+    userId
   );
 
-  // Also update active account if different from primary
-  const activeAcc = getActiveAccount();
-  if (activeAcc && activeAcc.id !== 'instagram_primary') {
+  if (updateRes.changes === 0) {
     db.prepare(`
-      UPDATE account_connections 
-      SET account_id = ?, username = ?, name = ?, profile_picture_url = ?, biography = ?,
-          followers_count = ?, follows_count = ?, media_count = ?, access_token = ?, 
-          is_connected = 1, updated_at = ?
-      WHERE id = ?
+      INSERT INTO account_connections (
+        id, user_id, platform, account_id, username, name, profile_picture_url, biography,
+        followers_count, follows_count, media_count, access_token, is_connected, is_active, updated_at
+      ) VALUES (?, ?, 'instagram', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?)
     `).run(
+      targetAccId,
+      userId,
       instagramAccountId,
       p.username,
       p.name,
@@ -1275,29 +1358,27 @@ app.post("/api/auth/instagram/direct-token", rateLimiter(10, 60_000), async (req
       p.follows_count,
       p.media_count,
       encToken,
-      now,
-      activeAcc.id
+      now
     );
   }
 
-  // Wake up autonomous engine if it was waiting for instagram
-  const updateConfig = db.prepare(`
+  // Wake up user's autonomous engine if it was waiting for instagram
+  db.prepare(`
     UPDATE autonomous_config 
     SET current_stage = CASE WHEN current_stage = 'waiting_for_instagram' THEN 'idle' ELSE current_stage END,
         next_run = CASE WHEN current_stage = 'waiting_for_instagram' THEN ? ELSE next_run END,
         updated_at = ?
-    WHERE id = 'default_config'
-  `);
-  updateConfig.run(now, now);
+    WHERE user_id = ?
+  `).run(now, now, userId);
 
-  // Enqueue live insights sync
-  enqueueJob('SYNC_INSTAGRAM_INSIGHTS', { initial: true });
+  // Enqueue live insights sync for this user
+  enqueueJob('SYNC_INSTAGRAM_INSIGHTS', { initial: true, userId });
 
-  // Trigger immediate publication of any pending queued reel
-  const stalledReel = getNextQueuedReel();
+  // Trigger immediate publication of any pending queued reel for this user
+  const stalledReel = getNextQueuedReel(userId);
 
   if (stalledReel) {
-    const acc = db.prepare('SELECT * FROM account_connections WHERE id = ?').get('instagram_primary');
+    const acc = db.prepare('SELECT * FROM account_connections WHERE id = ? AND user_id = ?').get(targetAccId, userId);
     console.log(`[Direct Token Connect] Waking up queued reel "${stalledReel.title}" (${stalledReel.id}) for immediate publishing...`);
     publishReelInternal(stalledReel, acc).catch((e: any) => console.warn('[Direct Token Connect] Queued reel publish failed:', e?.message));
   }
@@ -1347,16 +1428,18 @@ app.post("/api/auth/instagram/sync-token", rateLimiter(10, 60_000), async (req, 
     accountId = p.id;
   }
 
+  const userId = getCurrentUserId();
+  const active = getActiveAccount(userId);
+  const targetAccId = active?.id || (isOwnerUser(userId) ? 'instagram_primary' : `ig_${userId}`);
   const encToken = encryptSecret(token);
   const now = new Date().toISOString();
 
-  // Update primary account
   db.prepare(`
     UPDATE account_connections 
     SET account_id = ?, username = ?, name = ?, profile_picture_url = ?, biography = ?,
         followers_count = ?, follows_count = ?, media_count = ?, access_token = ?, 
         meta_app_id = NULL, meta_app_secret = NULL, is_connected = 1, updated_at = ?
-    WHERE id = 'instagram_primary'
+    WHERE id = ? AND user_id = ?
   `).run(
     accountId,
     p.username,
@@ -1367,48 +1450,26 @@ app.post("/api/auth/instagram/sync-token", rateLimiter(10, 60_000), async (req, 
     p.follows_count,
     p.media_count,
     encToken,
-    now
+    now,
+    targetAccId,
+    userId
   );
 
-  // Also update active account if different from primary
-  const active = getActiveAccount();
-  if (active && active.id !== 'instagram_primary') {
-    db.prepare(`
-      UPDATE account_connections
-      SET account_id = ?, username = ?, name = ?, profile_picture_url = ?, biography = ?,
-          followers_count = ?, follows_count = ?, media_count = ?, access_token = ?,
-          is_connected = 1, updated_at = ?
-      WHERE id = ?
-    `).run(
-      accountId,
-      p.username,
-      p.name,
-      p.profile_picture_url || '',
-      p.biography || '',
-      p.followers_count,
-      p.follows_count,
-      p.media_count,
-      encToken,
-      now,
-      active.id
-    );
-  }
-
-  // Wake up autonomous engine if it was waiting for instagram
+  // Wake up user's autonomous engine if it was waiting for instagram
   db.prepare(`
     UPDATE autonomous_config 
     SET current_stage = CASE WHEN current_stage = 'waiting_for_instagram' THEN 'idle' ELSE current_stage END,
         next_run = CASE WHEN current_stage = 'waiting_for_instagram' THEN ? ELSE next_run END,
         updated_at = ?
-    WHERE id = 'default_config'
-  `).run(now, now);
+    WHERE user_id = ?
+  `).run(now, now, userId);
 
-  // Trigger publish of any queued reels
+  // Trigger publish of any queued reels for this user
   let publishedQueuedReel: any = null;
-  const stalledReel = getNextQueuedReel();
+  const stalledReel = getNextQueuedReel(userId);
 
   if (stalledReel) {
-    const acc = db.prepare('SELECT * FROM account_connections WHERE id = ?').get('instagram_primary');
+    const acc = db.prepare('SELECT * FROM account_connections WHERE id = ? AND user_id = ?').get(targetAccId, userId);
     try {
       console.log(`[Sync-Token] Immediately publishing queued reel "${stalledReel.title}"...`);
       publishedQueuedReel = await publishReelInternal(stalledReel, acc);
@@ -1478,17 +1539,19 @@ app.post("/api/accounts/switch", (req, res) => {
 app.post("/api/accounts/create", async (req, res) => {
   const { username, name, biography, niche, accessToken, accountId } = req.body || {};
   if (!username) return res.status(400).json({ success: false, error: "username is required." });
+  const userId = getCurrentUserId();
   const cleanUsername = String(username).replace(/^@/, '').trim();
-  const id = `account_${cleanUsername.toLowerCase().replace(/[^a-z0-9_]/g, '')}_${Date.now().toString(36)}`;
+  const id = `account_${userId}_${cleanUsername.toLowerCase().replace(/[^a-z0-9_]/g, '')}_${Date.now().toString(36)}`;
   const now = new Date().toISOString();
 
   db.prepare(`
     INSERT INTO account_connections (
-      id, platform, account_id, username, name, profile_picture_url, biography,
+      id, user_id, platform, account_id, username, name, profile_picture_url, biography,
       followers_count, follows_count, media_count, access_token, is_connected, is_active, updated_at
-    ) VALUES (?, 'instagram', ?, ?, ?, '', ?, 0, 0, 0, ?, ?, 1, ?)
+    ) VALUES (?, ?, 'instagram', ?, ?, ?, '', ?, 0, 0, 0, ?, ?, 1, ?)
   `).run(
     id,
+    userId,
     accountId || '',
     `@${cleanUsername}`,
     name || cleanUsername,
@@ -1498,7 +1561,7 @@ app.post("/api/accounts/create", async (req, res) => {
     now
   );
 
-  switchActiveAccount(id);
+  switchActiveAccount(id, userId);
 
   // Automatically synthesize initial Content DNA if niche or bio provided
   try {
@@ -1514,6 +1577,9 @@ app.post("/api/accounts/create", async (req, res) => {
 // POST /api/accounts/:id/learn-persona - Reverse-engineer account Content DNA from Instagram
 app.post("/api/accounts/:id/learn-persona", async (req, res) => {
   try {
+    const userId = getCurrentUserId();
+    const owned = db.prepare('SELECT id FROM account_connections WHERE id = ? AND user_id = ?').get(req.params.id, userId);
+    if (!owned) return res.status(404).json({ success: false, error: "Account not found in your workspace." });
     const { customDescription, sampleCaptions, referenceNiche } = req.body || {};
     const persona = await learnAccountPersona(req.params.id, { customDescription, sampleCaptions, referenceNiche });
     const state = getDatabaseState();
@@ -1526,12 +1592,15 @@ app.post("/api/accounts/:id/learn-persona", async (req, res) => {
 
 // POST /api/accounts/:id/update-persona - Manually update or fine-tune account Content DNA
 app.post("/api/accounts/:id/update-persona", (req, res) => {
+  const userId = getCurrentUserId();
+  const owned = db.prepare('SELECT id FROM account_connections WHERE id = ? AND user_id = ?').get(req.params.id, userId);
+  if (!owned) return res.status(404).json({ success: false, error: "Account not found in your workspace." });
   const { persona } = req.body || {};
   if (!persona) return res.status(400).json({ success: false, error: "persona object is required." });
   updateAccountPersona(req.params.id, persona);
   if (persona.brand || persona.handle) {
-    db.prepare('UPDATE account_connections SET name = COALESCE(?, name), username = COALESCE(?, username), updated_at = ? WHERE id = ?')
-      .run(persona.brand || null, persona.handle || null, new Date().toISOString(), req.params.id);
+    db.prepare('UPDATE account_connections SET name = COALESCE(?, name), username = COALESCE(?, username), updated_at = ? WHERE id = ? AND user_id = ?')
+      .run(persona.brand || null, persona.handle || null, new Date().toISOString(), req.params.id, userId);
   }
   const state = getDatabaseState();
   res.json({ success: true, persona, store: state });
@@ -1539,15 +1608,16 @@ app.post("/api/accounts/:id/update-persona", (req, res) => {
 
 // DELETE /api/accounts/:id - Remove managed account
 app.delete("/api/accounts/:id", (req, res) => {
+  const userId = getCurrentUserId();
   const id = req.params.id;
-  const accounts = getAllAccounts();
+  const accounts = getAllAccounts(userId);
   if (accounts.length <= 1) {
     return res.status(400).json({ success: false, error: "Cannot delete the only account in workspace." });
   }
-  db.prepare('DELETE FROM account_connections WHERE id = ?').run(id);
-  const remaining = getAllAccounts();
+  db.prepare('DELETE FROM account_connections WHERE id = ? AND user_id = ?').run(id, userId);
+  const remaining = getAllAccounts(userId);
   if (remaining.length > 0 && !remaining.some(a => a.is_active)) {
-    switchActiveAccount(remaining[0].id);
+    switchActiveAccount(remaining[0].id, userId);
   }
   const state = getDatabaseState();
   res.json({ success: true, id, store: state });
@@ -1555,23 +1625,27 @@ app.delete("/api/accounts/:id", (req, res) => {
 
 // POST /api/auth/instagram/disconnect - Disconnect account and reset SQLite state
 app.post("/api/auth/instagram/disconnect", rateLimiter(20, 60_000), (req, res) => {
-  const active = getActiveAccount();
+  const userId = getCurrentUserId();
+  const active = getActiveAccount(userId);
+  const defaultHandle = isOwnerUser(userId) ? '@texvic_ai' : '@creator';
+  const defaultName = isOwnerUser(userId) ? 'TEXVIC.Ai' : 'Creator Studio';
   const updateAccount = db.prepare(`
     UPDATE account_connections 
-    SET account_id = '', username = '@texvic_ai', name = 'TEXVIC.Ai', profile_picture_url = '', 
-        biography = '⚡ Autonomous Instagram growth & reach agent for TEXVIC.Ai',
+    SET account_id = '', username = ?, name = ?, profile_picture_url = '', 
+        biography = '',
         followers_count = 0, follows_count = 0, media_count = 0, access_token = '', 
         is_connected = 0, updated_at = ?
-    WHERE id = ?
+    WHERE id = ? AND user_id = ?
   `);
-  updateAccount.run(new Date().toISOString(), active?.id || 'instagram_primary');
+  updateAccount.run(defaultHandle, defaultName, new Date().toISOString(), active?.id || (isOwnerUser(userId) ? 'instagram_primary' : `ig_${userId}`), userId);
 
   res.json({ success: true, message: "Account disconnected successfully." });
 });
 
 // GET /api/account/status - Verify the stored Instagram connection against Meta
 app.get("/api/account/status", async (req, res) => {
-  let account = getActiveAccount();
+  const userId = getCurrentUserId();
+  let account = getActiveAccount(userId);
 
   const disconnectedAccount = (status: 'disconnected' | 'verification_failed' = 'disconnected', error?: string) => ({
     success: true,
@@ -1579,21 +1653,21 @@ app.get("/api/account/status", async (req, res) => {
     connectionStatus: status,
     error,
     account: {
-      handle: '@texvic_ai',
-      name: 'TEXVIC.Ai',
+      handle: account?.username || (isOwnerUser(userId) ? '@texvic_ai' : '@creator'),
+      name: account?.name || (isOwnerUser(userId) ? 'TEXVIC.Ai' : 'Creator Studio'),
       avatar: '',
       followers: 0,
       followersChange: 0,
       following: 0,
       postsCount: 0,
-      category: 'AI Growth Engine',
-      bio: '⚡ Autonomous Instagram growth & reach agent for TEXVIC.Ai\n🎬 Real-time viral reels, carousels, and 24/7 engagement',
+      category: 'Creator / Business',
+      bio: account?.biography || '',
       isVerified: false
     }
   });
 
-  // If DB account is disconnected or missing token, attempt auto-healing from environment variables
-  if (!account?.is_connected || !account.access_token || !account.account_id) {
+  // If DB account is disconnected or missing token, attempt auto-healing from environment variables (owner only)
+  if ((!account?.is_connected || !account.access_token || !account.account_id) && isOwnerUser(userId)) {
     const ensured = await ensureInstagramConnected();
     if (ensured?.is_connected) {
       account = ensured;
@@ -1611,8 +1685,8 @@ app.get("/api/account/status", async (req, res) => {
     db.prepare(`
       UPDATE account_connections
       SET is_connected = 0, updated_at = ?
-      WHERE id = 'instagram_primary'
-    `).run(new Date().toISOString());
+      WHERE id = ? AND user_id = ?
+    `).run(new Date().toISOString(), account.id, userId);
     return res.json(disconnectedAccount('verification_failed', 'Stored Instagram credentials could not be decrypted. Please reconnect Instagram.'));
   }
 
@@ -1636,7 +1710,7 @@ app.get("/api/account/status", async (req, res) => {
         UPDATE account_connections
         SET account_id = ?, username = ?, name = ?, profile_picture_url = ?, biography = ?,
             followers_count = ?, follows_count = ?, media_count = ?, is_connected = 1, updated_at = ?
-        WHERE id = 'instagram_primary'
+        WHERE id = ? AND user_id = ?
       `).run(
         p.id,
         p.username,
@@ -1646,7 +1720,9 @@ app.get("/api/account/status", async (req, res) => {
         p.followers_count,
         p.follows_count,
         p.media_count,
-        new Date().toISOString()
+        new Date().toISOString(),
+        account.id,
+        userId
       );
     }
 
@@ -1675,8 +1751,8 @@ app.get("/api/account/status", async (req, res) => {
     String(liveProfile.errorCode || '') === '190';
 
   if (authFailure) {
-    // Check if fallback environment credentials are valid before marking disconnected
-    const envToken = (process.env.META_ACCESS_TOKEN || '').trim();
+    // Check if fallback environment credentials are valid before marking disconnected (owner only)
+    const envToken = isOwnerUser(userId) ? (process.env.META_ACCESS_TOKEN || '').trim() : '';
     if (envToken && envToken !== accessToken) {
       const fallbackProfile = await getInstagramAccountProfile(process.env.INSTAGRAM_ACCOUNT_ID || '', envToken);
       if (fallbackProfile.success && fallbackProfile.data) {
@@ -1687,7 +1763,7 @@ app.get("/api/account/status", async (req, res) => {
           SET account_id = ?, username = ?, name = ?, profile_picture_url = ?, biography = ?,
               followers_count = ?, follows_count = ?, media_count = ?, access_token = ?,
               is_connected = 1, updated_at = ?
-          WHERE id = 'instagram_primary'
+          WHERE id = ? AND user_id = ?
         `).run(
           process.env.INSTAGRAM_ACCOUNT_ID || fb.id,
           fb.username,
@@ -1698,7 +1774,9 @@ app.get("/api/account/status", async (req, res) => {
           fb.follows_count,
           fb.media_count,
           encryptSecret(envToken),
-          now
+          now,
+          account.id,
+          userId
         );
         return res.json({
           success: true,
@@ -1725,8 +1803,8 @@ app.get("/api/account/status", async (req, res) => {
     db.prepare(`
       UPDATE account_connections
       SET is_connected = 0, updated_at = ?
-      WHERE id = 'instagram_primary'
-    `).run(new Date().toISOString());
+      WHERE id = ? AND user_id = ?
+    `).run(new Date().toISOString(), account.id, userId);
 
     return res.json(disconnectedAccount(
       'disconnected',
@@ -1762,9 +1840,10 @@ app.get("/api/auth/facebook/status", async (req, res) => {
         username: pageCheck.data.username || pageConn.username || pageConn.pageId
       };
     } else {
-      // Token is invalid/expired - update DB to reflect reality
+      // Token is invalid/expired - update DB to reflect reality for current user
       try {
-        db.prepare("UPDATE account_connections SET is_connected = 0 WHERE id = 'facebook_page'").run();
+        const userId = getCurrentUserId();
+        db.prepare("UPDATE account_connections SET is_connected = 0 WHERE user_id = ? AND platform = 'facebook_page'").run(userId);
       } catch {}
       pageDetails = {
         isConnected: false,
@@ -1776,7 +1855,8 @@ app.get("/api/auth/facebook/status", async (req, res) => {
     }
   } else {
     try {
-      const pageRow = db.prepare("SELECT * FROM account_connections WHERE (id = 'facebook_page' OR platform = 'facebook_page') AND access_token != '' LIMIT 1").get() as any;
+      const userId = getCurrentUserId();
+      const pageRow = db.prepare("SELECT * FROM account_connections WHERE user_id = ? AND (id = 'facebook_page' OR platform = 'facebook_page') AND access_token != '' LIMIT 1").get(userId) as any;
       if (pageRow && pageRow.account_id) {
         pageDetails = {
           isConnected: false,
@@ -1814,7 +1894,8 @@ app.get("/api/auth/facebook/status", async (req, res) => {
     }
   } else {
     try {
-      const accRow = db.prepare("SELECT * FROM account_connections WHERE (id = 'facebook_account' OR platform = 'facebook_account') AND access_token != '' LIMIT 1").get() as any;
+      const userId = getCurrentUserId();
+      const accRow = db.prepare("SELECT * FROM account_connections WHERE user_id = ? AND (id = 'facebook_account' OR platform = 'facebook_account') AND access_token != '' LIMIT 1").get(userId) as any;
       if (accRow && accRow.account_id) {
         accountDetails = {
           isConnected: false,
@@ -2095,8 +2176,7 @@ app.get("/api/auth/youtube/url", (req, res) => {
     });
   }
 
-  const state = crypto.randomBytes(16).toString('hex');
-  oauthStates.set(state, Date.now());
+  const state = generateOAuthState(getCurrentUserId());
 
   const host = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
   const redirectUri = `${host.replace(/\/$/, '')}/auth/youtube/callback`;
@@ -2119,6 +2199,9 @@ app.post("/api/auth/youtube/app-credentials", (req, res) => {
 app.get("/auth/youtube/callback", async (req, res) => {
   const { code, state, error, error_description } = req.query;
 
+  const stateCheck = validateOAuthState(String(state || ''));
+  const oauthUserId = stateCheck.userId || getAuthenticatedSessionUser(req)?.id || getCurrentUserId();
+
   if (error) {
     const safeErr = String(error_description || error).replace(/['"\\]/g, ' ');
     return res.send(`
@@ -2139,6 +2222,8 @@ app.get("/auth/youtube/callback", async (req, res) => {
       </html>
     `);
   }
+
+  return runWithUserContext(oauthUserId, async () => {
 
   const appCreds = getYouTubeAppCredentials();
   const clientId = appCreds.clientId;
@@ -2209,6 +2294,7 @@ app.get("/auth/youtube/callback", async (req, res) => {
       </body>
     </html>
   `);
+  });
 });
 
 // POST /api/auth/youtube/direct-token - Connect directly using OAuth Client ID, Secret, Refresh Token or Access Token
@@ -2342,8 +2428,7 @@ app.get("/api/auth/tiktok/url", (req, res) => {
     });
   }
 
-  const state = crypto.randomBytes(16).toString('hex');
-  oauthStates.set(state, Date.now());
+  const state = generateOAuthState(getCurrentUserId());
 
   const host = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
   const redirectUri = `${host.replace(/\/$/, '')}/auth/tiktok/callback`;
@@ -2366,6 +2451,9 @@ app.post("/api/auth/tiktok/app-credentials", (req, res) => {
 app.get("/auth/tiktok/callback", async (req, res) => {
   const { code, state, error, error_description } = req.query;
 
+  const stateCheck = validateOAuthState(String(state || ''));
+  const oauthUserId = stateCheck.userId || getAuthenticatedSessionUser(req)?.id || getCurrentUserId();
+
   if (error) {
     const safeErr = String(error_description || error).replace(/['"\\]/g, ' ');
     return res.send(`
@@ -2386,6 +2474,8 @@ app.get("/auth/tiktok/callback", async (req, res) => {
       </html>
     `);
   }
+
+  return runWithUserContext(oauthUserId, async () => {
 
   const appCreds = getTikTokAppCredentials();
   const clientKey = appCreds.clientKey;
@@ -2455,6 +2545,7 @@ app.get("/auth/tiktok/callback", async (req, res) => {
       </body>
     </html>
   `);
+  });
 });
 
 // POST /api/auth/tiktok/direct-token - Connect directly using Client Key, Secret or Access Token
@@ -2495,6 +2586,7 @@ app.post("/api/auth/tiktok/disconnect", (req, res) => {
 
 // GET /api/reels/youtube-sync-status - Count unposted historical reels for YouTube Shorts
 app.get("/api/reels/youtube-sync-status", (req, res) => {
+  const userId = getCurrentUserId();
   const ytConn = getYouTubeConnection();
   const isConnected = Boolean(ytConn?.isConnected && ytConn.accessToken);
 
@@ -2504,7 +2596,8 @@ app.get("/api/reels/youtube-sync-status", (req, res) => {
       SUM(CASE WHEN yt_status = 'published' OR yt_video_id IS NOT NULL THEN 1 ELSE 0 END) as publishedCount,
       SUM(CASE WHEN (yt_status IS NULL OR yt_status != 'published') AND (yt_video_id IS NULL) AND video_url IS NOT NULL THEN 1 ELSE 0 END) as unpostedCount
     FROM reels
-  `).get() as any;
+    WHERE user_id = ?
+  `).get(userId) as any;
 
   res.json({
     success: true,
@@ -2518,6 +2611,7 @@ app.get("/api/reels/youtube-sync-status", (req, res) => {
 
 // POST /api/reels/sync-youtube-batch - Batch sync unposted historical reels to YouTube Shorts
 app.post("/api/reels/sync-youtube-batch", async (req, res) => {
+  const userId = getCurrentUserId();
   const ytConn = getYouTubeConnection();
   if (!ytConn?.isConnected || !ytConn.accessToken) {
     return res.status(400).json({ success: false, error: 'YouTube Channel is not connected. Connect YouTube in Settings.' });
@@ -2528,12 +2622,13 @@ app.post("/api/reels/sync-youtube-batch", async (req, res) => {
 
   const unpostedReels = db.prepare(`
     SELECT * FROM reels
-    WHERE video_url IS NOT NULL
+    WHERE user_id = ?
+      AND video_url IS NOT NULL
       AND (yt_status IS NULL OR yt_status != 'published')
       AND yt_video_id IS NULL
     ORDER BY created_at DESC
     LIMIT ?
-  `).all(limit) as any[];
+  `).all(userId, limit) as any[];
 
   if (unpostedReels.length === 0) {
     return res.json({
@@ -2634,13 +2729,14 @@ app.post("/api/reels/sync-youtube-batch", async (req, res) => {
 
 // POST /api/reels/:id/publish-youtube - Manual/Instant publish to YouTube Shorts
 app.post("/api/reels/:id/publish-youtube", async (req, res) => {
+  const userId = getCurrentUserId();
   const { id } = req.params;
   const ytConn = getYouTubeConnection();
   if (!ytConn?.isConnected || !ytConn.accessToken) {
     return res.status(400).json({ success: false, error: 'YouTube Channel is not connected. Connect YouTube in Settings.' });
   }
 
-  const reel = db.prepare('SELECT * FROM reels WHERE id = ?').get(id) as any;
+  const reel = db.prepare('SELECT * FROM reels WHERE id = ? AND user_id = ?').get(id, userId) as any;
   if (!reel) {
     return res.status(404).json({ success: false, error: 'Reel not found.' });
   }
@@ -2684,13 +2780,14 @@ app.post("/api/reels/:id/publish-youtube", async (req, res) => {
 
 // POST /api/reels/:id/publish-tiktok - Manual/Instant publish to TikTok
 app.post("/api/reels/:id/publish-tiktok", async (req, res) => {
+  const userId = getCurrentUserId();
   const { id } = req.params;
   const ttConn = getTikTokConnection();
   if (!ttConn?.isConnected || !ttConn.accessToken) {
     return res.status(400).json({ success: false, error: 'TikTok Account is not connected.' });
   }
 
-  const reel = db.prepare('SELECT * FROM reels WHERE id = ?').get(id) as any;
+  const reel = db.prepare('SELECT * FROM reels WHERE id = ? AND user_id = ?').get(id, userId) as any;
   if (!reel) {
     return res.status(404).json({ success: false, error: 'Reel not found.' });
   }
@@ -2776,68 +2873,73 @@ app.post("/api/webhooks/instagram", async (req, res) => {
 
   if (body.object === "instagram") {
     for (const entry of body.entry || []) {
-      const entryId = entry.id;
-      
-      // Store raw webhook event into SQLite
-      const insertEvent = db.prepare(`
-        INSERT INTO webhook_events (id, event_type, entry_id, payload_json, processed, created_at)
-        VALUES (?, ?, ?, ?, 1, ?)
-      `);
-      insertEvent.run(`evt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, 'instagram_change', entryId, JSON.stringify(entry), new Date().toISOString());
+      const entryId = String(entry.id || '');
+      const matchingAccount = entryId
+        ? (db.prepare('SELECT user_id FROM account_connections WHERE account_id = ? LIMIT 1').get(entryId) as any)
+        : null;
+      const webhookUserId = matchingAccount?.user_id || DEFAULT_OWNER_USER_ID;
 
-      // Check for incoming comments
-      for (const change of entry.changes || []) {
-        if (change.field === "comments") {
-          const val = change.value;
-          const commentId = val.id;
-          const text = val.text || '';
-          const authorId = val.from?.id;
-          const authorUsername = val.from?.username ? `@${val.from.username}` : '@user';
-          const mediaId = val.media?.id;
+      await runWithUserContext(webhookUserId, async () => {
+        // Store raw webhook event into SQLite
+        const insertEvent = db.prepare(`
+          INSERT INTO webhook_events (id, event_type, entry_id, payload_json, processed, created_at)
+          VALUES (?, ?, ?, ?, 1, ?)
+        `);
+        insertEvent.run(`evt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, 'instagram_change', entryId, JSON.stringify(entry), new Date().toISOString());
 
-          const insertComment = db.prepare(`
-            INSERT OR IGNORE INTO comments_inbox (
-              id, ig_comment_id, ig_media_id, author_username, author_id, comment_text, timestamp, sentiment, reply_status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'positive', 'pending', ?)
-          `);
-          insertComment.run(`comm-${commentId}`, commentId, mediaId, authorUsername, authorId, text, new Date().toISOString(), new Date().toISOString());
+        // Check for incoming comments
+        for (const change of entry.changes || []) {
+          if (change.field === "comments") {
+            const val = change.value;
+            const commentId = val.id;
+            const text = val.text || '';
+            const authorId = val.from?.id;
+            const authorUsername = val.from?.username ? `@${val.from.username}` : '@user';
+            const mediaId = val.media?.id;
 
-          // Trigger Auto-Responder rules if keywords matched (Instant Comment-to-DM Engine)
-          const matchedTrigger = findMatchingLeadTrigger(text);
+            const insertComment = db.prepare(`
+              INSERT OR IGNORE INTO comments_inbox (
+                id, user_id, ig_comment_id, ig_media_id, author_username, author_id, comment_text, timestamp, sentiment, reply_status, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'positive', 'pending', ?)
+            `);
+            insertComment.run(`comm-${commentId}`, webhookUserId, commentId, mediaId, authorUsername, authorId, text, new Date().toISOString(), new Date().toISOString());
 
-          if (matchedTrigger) {
-            incrementLeadMagnetTrigger(matchedTrigger.id);
-            const accountQuery = db.prepare('SELECT * FROM account_connections WHERE id = ?');
-            const account = accountQuery.get('instagram_primary') as any;
-            const replyMsg = matchedTrigger.public_reply_template || `⚡ Sent! Check your Instagram Direct Messages for the ${matchedTrigger.resource_name}!`;
+            // Trigger Auto-Responder rules if keywords matched (Instant Comment-to-DM Engine)
+            const matchedTrigger = findMatchingLeadTrigger(text, webhookUserId);
 
-            if (account?.access_token) {
-              await replyToInstagramComment(commentId, replyMsg, decryptSecret(account.access_token));
+            if (matchedTrigger) {
+              incrementLeadMagnetTrigger(matchedTrigger.id);
+              const account = getActiveAccount(webhookUserId);
+              const replyMsg = matchedTrigger.public_reply_template || `⚡ Sent! Check your Instagram Direct Messages for the ${matchedTrigger.resource_name}!`;
+
+              if (account?.access_token) {
+                await replyToInstagramComment(commentId, replyMsg, decryptSecret(account.access_token));
+              }
+
+              db.prepare(`
+                UPDATE comments_inbox 
+                SET reply_status = 'replied', reply_text = ?, automated_dm_sent = 1, dm_keyword_triggered = ?
+                WHERE ig_comment_id = ? AND user_id = ?
+              `).run(replyMsg, matchedTrigger.keyword, commentId, webhookUserId);
+
+              // Dispatch / record direct message lead in CRM
+              const cleanAuthor = authorUsername.replace(/^@/, '');
+              const leadUserId = authorId || `user-${cleanAuthor}`;
+              await processDmConversation(leadUserId, cleanAuthor, matchedTrigger.message_template);
+
+              // Notify Telegram Sentinel
+              notifyLeadReceived({
+                username: authorUsername,
+                triggerWord: matchedTrigger.keyword,
+                commentText: text,
+                dmReplyText: matchedTrigger.message_template
+              }).catch(() => {});
+
+              console.log(`[Instant Comment-to-DM] Auto-replied to comment ${commentId} triggered by keyword "${matchedTrigger.keyword}" for @${cleanAuthor}.`);
             }
-
-            db.prepare(`
-              UPDATE comments_inbox 
-              SET reply_status = 'replied', reply_text = ?, automated_dm_sent = 1, dm_keyword_triggered = ?
-              WHERE ig_comment_id = ?
-            `).run(replyMsg, matchedTrigger.keyword, commentId);
-
-            // Dispatch / record direct message lead in CRM
-            const cleanAuthor = authorUsername.replace(/^@/, '');
-            const leadUserId = authorId || `user-${cleanAuthor}`;
-            await processDmConversation(leadUserId, cleanAuthor, matchedTrigger.message_template);
-
-            // Notify Telegram Sentinel
-            notifyLeadReceived({
-              username: authorUsername,
-              triggerWord: matchedTrigger.keyword,
-              commentText: text,
-              dmReplyText: matchedTrigger.message_template
-            }).catch(() => {});
-
-            console.log(`[Instant Comment-to-DM] Auto-replied to comment ${commentId} triggered by keyword "${matchedTrigger.keyword}" for @${cleanAuthor}.`);
           }
         }
-      }
+      });
     }
 
     return res.status(200).send("EVENT_RECEIVED");
@@ -2848,14 +2950,14 @@ app.post("/api/webhooks/instagram", async (req, res) => {
 
 // POST /api/instagram/sync-comments - Pull latest comments on published reels
 app.post("/api/instagram/sync-comments", async (req, res) => {
-  const accountQuery = db.prepare('SELECT * FROM account_connections WHERE id = ?');
-  const account = accountQuery.get('instagram_primary') as any;
+  const userId = getCurrentUserId();
+  const account = getActiveAccount(userId);
 
   if (!account?.access_token) {
     return res.status(400).json({ success: false, error: "Instagram account not connected" });
   }
 
-  const publishedReels = db.prepare(`SELECT ig_media_id FROM reels WHERE ig_media_id IS NOT NULL ORDER BY created_at DESC LIMIT 5`).all() as any[];
+  const publishedReels = db.prepare(`SELECT ig_media_id FROM reels WHERE user_id = ? AND ig_media_id IS NOT NULL ORDER BY created_at DESC LIMIT 5`).all(userId) as any[];
 
   let syncedCount = 0;
   for (const r of publishedReels) {
@@ -2863,25 +2965,25 @@ app.post("/api/instagram/sync-comments", async (req, res) => {
     if (commentsRes.success && commentsRes.comments) {
       const insert = db.prepare(`
         INSERT OR IGNORE INTO comments_inbox (
-          id, ig_comment_id, ig_media_id, author_username, comment_text, timestamp, sentiment, reply_status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'positive', 'pending', ?)
+          id, user_id, ig_comment_id, ig_media_id, author_username, comment_text, timestamp, sentiment, reply_status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'positive', 'pending', ?)
       `);
       for (const c of commentsRes.comments) {
-        insert.run(`comm-${c.id}`, c.id, r.ig_media_id, c.username, c.text, c.timestamp, new Date().toISOString());
+        insert.run(`comm-${userId}-${c.id}`, userId, c.id, r.ig_media_id, c.username, c.text, c.timestamp, new Date().toISOString());
         syncedCount++;
       }
     }
   }
 
-  const allComments = db.prepare(`SELECT * FROM comments_inbox ORDER BY timestamp DESC LIMIT 50`).all();
+  const allComments = db.prepare(`SELECT * FROM comments_inbox WHERE user_id = ? ORDER BY timestamp DESC LIMIT 50`).all(userId);
   res.json({ success: true, syncedCount, comments: allComments });
 });
 
 // POST /api/instagram/reply-comment - Reply directly via Meta Graph API
 app.post("/api/instagram/reply-comment", async (req, res) => {
+  const userId = getCurrentUserId();
   const { commentId, replyText } = req.body;
-  const accountQuery = db.prepare('SELECT * FROM account_connections WHERE id = ?');
-  const account = accountQuery.get('instagram_primary') as any;
+  const account = getActiveAccount(userId);
 
   if (!account?.access_token) {
     return res.status(400).json({ success: false, error: "Instagram account not connected." });
@@ -2895,8 +2997,8 @@ app.post("/api/instagram/reply-comment", async (req, res) => {
   db.prepare(`
     UPDATE comments_inbox 
     SET reply_status = 'replied', reply_text = ?
-    WHERE ig_comment_id = ?
-  `).run(replyText, commentId);
+    WHERE ig_comment_id = ? AND user_id = ?
+  `).run(replyText, commentId, userId);
 
   res.json({ success: true, replyId: replyRes.replyId });
 });
@@ -2914,8 +3016,8 @@ app.post("/api/instagram/reply-comment", async (req, res) => {
 
 // POST /api/instagram/sync-insights - Live Ingestion from Meta Graph API
 app.post("/api/instagram/sync-insights", async (req, res) => {
-  const accountQuery = db.prepare('SELECT * FROM account_connections WHERE id = ?');
-  const account = accountQuery.get('instagram_primary') as any;
+  const userId = getCurrentUserId();
+  const account = getActiveAccount(userId);
 
   if (!account?.is_connected || !account?.access_token || !account?.account_id) {
     return res.status(400).json({
@@ -2951,10 +3053,11 @@ app.post("/api/instagram/sync-insights", async (req, res) => {
   // Store complete snapshot in SQLite
   db.prepare(`
     INSERT INTO insights_snapshots (
-      id, timestamp, impressions, reach, profile_views, total_reel_plays, avg_watch_time, loop_completion_rate, engagement_rate, raw_metrics_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, user_id, timestamp, impressions, reach, profile_views, total_reel_plays, avg_watch_time, loop_completion_rate, engagement_rate, raw_metrics_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
-    `snap-${Date.now()}`,
+    `snap-${userId}-${Date.now()}`,
+    userId,
     new Date().toISOString(),
     effImpressions,
     effReach,
@@ -2971,15 +3074,15 @@ app.post("/api/instagram/sync-insights", async (req, res) => {
     const updateReel = db.prepare(`
       UPDATE reels 
       SET reach = ?, views = ?, likes = ?, comments_count = ?, shares = ?, updated_at = ?
-      WHERE ig_media_id = ?
+      WHERE ig_media_id = ? AND user_id = ?
     `);
     for (const med of insightsRes.recentMediaInsights) {
-      updateReel.run(med.reach, med.plays, med.likes, med.comments, med.shares, new Date().toISOString(), med.mediaId);
+      updateReel.run(med.reach, med.plays, med.likes, med.comments, med.shares, new Date().toISOString(), med.mediaId, userId);
     }
   }
 
   // Update strategy feedback
-  const feedback = computeStrategyFeedback();
+  const feedback = computeStrategyFeedback(userId);
 
   res.json({
     success: true,
@@ -3039,12 +3142,13 @@ export function generateLiveStrategyInsights(
 }
 
 // Helper to assemble full application state from SQLite
-function getDatabaseState() {
-  const account = getActiveAccount() || {
-    id: 'instagram_primary',
+function getDatabaseState(userId: string = getCurrentUserId()) {
+  const ownerFallback = isOwnerUser(userId);
+  const account = getActiveAccount(userId) || {
+    id: ownerFallback ? 'instagram_primary' : `ig_${userId}`,
     is_connected: 0,
-    username: '@SARLX.Ai',
-    name: 'SARLX.Ai',
+    username: ownerFallback ? '@theuntoldarch' : '@creator',
+    name: ownerFallback ? 'The Untold Archive' : 'Creator Studio',
     followers_count: 0,
     follows_count: 0,
     media_count: 0
@@ -3052,7 +3156,7 @@ function getDatabaseState() {
 
   const accountPersona = account.persona_json ? JSON.parse(account.persona_json) : null;
 
-  const rawReels = db.prepare('SELECT * FROM reels ORDER BY created_at DESC').all() as any[];
+  const rawReels = db.prepare('SELECT * FROM reels WHERE user_id = ? ORDER BY created_at DESC').all(userId) as any[];
   const prunedReelIds: string[] = [];
   const reels = rawReels.filter(r => {
     if (r.video_url && r.video_url.includes('/media/reels/') && r.status !== 'published') {
@@ -3120,12 +3224,12 @@ function getDatabaseState() {
   if (prunedReelIds.length > 0) {
     try {
       const pl = prunedReelIds.map(() => '?').join(',');
-      db.prepare(`DELETE FROM reels WHERE id IN (${pl})`).run(...prunedReelIds);
+      db.prepare(`DELETE FROM reels WHERE user_id = ? AND id IN (${pl})`).run(userId, ...prunedReelIds);
       console.log(`[Reels] Auto-pruned ${prunedReelIds.length} missing reel(s) from DB.`);
     } catch {}
   }
 
-  const comments = (db.prepare('SELECT * FROM comments_inbox ORDER BY timestamp DESC LIMIT 50').all() as any[]).map(c => ({
+  const comments = (db.prepare('SELECT * FROM comments_inbox WHERE user_id = ? ORDER BY timestamp DESC LIMIT 50').all(userId) as any[]).map(c => ({
     id: c.id,
     author: c.author_username,
     authorHandle: c.author_username,
@@ -3138,11 +3242,11 @@ function getDatabaseState() {
     reelTitle: 'Instagram Reel'
   }));
 
-  const snapshots = db.prepare('SELECT * FROM insights_snapshots ORDER BY timestamp DESC LIMIT 7').all() as any[];
+  const snapshots = db.prepare('SELECT * FROM insights_snapshots WHERE user_id = ? ORDER BY timestamp DESC LIMIT 7').all(userId) as any[];
   const latestSnap = snapshots[0] || { impressions: 0, reach: 0, profile_views: 0 };
 
-  const configRow = (db.prepare('SELECT * FROM autonomous_config WHERE id = ?').get('default_config') as any) || {};
-  const logs = (db.prepare('SELECT * FROM autonomous_logs ORDER BY timestamp DESC LIMIT 50').all() as any[]).map(l => ({
+  const configRow = (getAutonomousConfigForUser(userId) as any) || {};
+  const logs = (db.prepare('SELECT * FROM autonomous_logs WHERE user_id = ? ORDER BY timestamp DESC LIMIT 50').all(userId) as any[]).map(l => ({
     id: l.id,
     timestamp: l.timestamp,
     topicResearched: l.topic_researched,
@@ -3157,7 +3261,7 @@ function getDatabaseState() {
     viewsGained: l.views_gained
   }));
 
-  const rawPosts = db.prepare('SELECT * FROM posts ORDER BY created_at DESC').all() as any[];
+  const rawPosts = db.prepare('SELECT * FROM posts WHERE user_id = ? ORDER BY created_at DESC').all(userId) as any[];
   const prunedPostIds: string[] = [];
   const posts = rawPosts.filter(p => {
     if (p.slides_json && p.status !== 'published') {
@@ -3198,12 +3302,12 @@ function getDatabaseState() {
   if (prunedPostIds.length > 0) {
     try {
       const pl = prunedPostIds.map(() => '?').join(',');
-      db.prepare(`DELETE FROM posts WHERE id IN (${pl})`).run(...prunedPostIds);
+      db.prepare(`DELETE FROM posts WHERE user_id = ? AND id IN (${pl})`).run(userId, ...prunedPostIds);
       console.log(`[Posts] Auto-pruned ${prunedPostIds.length} missing post(s) from DB.`);
     } catch {}
   }
 
-  const strategyFeedback = configRow.strategy_feedback_json ? JSON.parse(configRow.strategy_feedback_json) : computeStrategyFeedback();
+  const strategyFeedback = configRow.strategy_feedback_json ? JSON.parse(configRow.strategy_feedback_json) : computeStrategyFeedback(userId);
 
   const publishedReels = reels.filter(r => r.status === 'published' || (r.views && r.views > 0));
   const totalReelPlays = reels.reduce((acc, r) => acc + (r.views || 0), 0);
@@ -3361,11 +3465,11 @@ function getDatabaseState() {
     reels,
     posts,
     comments,
-    accounts: getAllAccounts().map(a => ({
+    accounts: getAllAccounts(userId).map(a => ({
       ...a,
       persona: a.persona_json ? JSON.parse(a.persona_json) : null
     })),
-    activeAccountId: account.id || 'instagram_primary',
+    activeAccountId: account.id || (ownerFallback ? 'instagram_primary' : `ig_${userId}`),
     activePersona: accountPersona,
     autonomousMode: true,
     strategyFeedback,
@@ -3376,7 +3480,7 @@ function getDatabaseState() {
       formatPreference: configRow.format_preference || 'reels_only',
       lastRun: configRow.last_run,
       nextRun: configRow.next_run,
-      targetNiche: configRow.target_niche || accountPersona?.niche || "Must-Know AI Tools & Daily Productivity",
+      targetNiche: configRow.target_niche || accountPersona?.niche || (ownerFallback ? "Must-Know AI Tools & Daily Productivity" : "Viral Short-Form Storytelling"),
       currentStage: configRow.current_stage || "idle",
       instagramPublishing: {
         enabled: Boolean(account.is_connected),
@@ -3389,15 +3493,15 @@ function getDatabaseState() {
     },
     analytics: {
       profile: {
-        handle: account.username || '@SARLX.Ai',
-        name: account.name || 'SARLX.Ai',
+        handle: account.username || (ownerFallback ? '@theuntoldarch' : '@creator'),
+        name: account.name || (ownerFallback ? 'The Untold Archive' : 'Creator Studio'),
         avatar: account.profile_picture_url || '',
         followers: account.followers_count || 0,
         followersChange: 0,
         following: account.follows_count || 0,
         postsCount: account.media_count || reels.filter(r => r.status === 'published').length,
-        category: 'AI Growth Engine',
-        bio: account.biography || '⚡ Autonomous Instagram growth & reach agent for TEXVIC.Ai\n🎬 Real-time viral reels, carousels, and 24/7 engagement',
+        category: accountPersona?.niche || 'Creator / Business',
+        bio: account.biography || '',
         isVerified: (account.followers_count || 0) > 10000
       },
       metrics: {
@@ -3595,12 +3699,13 @@ Each slide theme should be chosen from: 'dark', 'indigo', 'slate', 'emerald', 'a
 });
 
 app.post("/api/reels", (req, res) => {
+  const userId = getCurrentUserId();
   const { reel } = req.body;
   if (!reel || !reel.id) {
     return res.status(400).json({ success: false, error: "Invalid reel payload" });
   }
 
-  const existing = db.prepare('SELECT id, status, ig_media_id FROM reels WHERE id = ?').get(reel.id) as any;
+  const existing = db.prepare('SELECT id, status, ig_media_id FROM reels WHERE id = ? AND user_id = ?').get(reel.id, userId) as any;
   const isAlreadyPublished = Boolean(existing && (existing.status === 'published' || existing.ig_media_id));
   const resolvedStatus = isAlreadyPublished ? 'published' : (reel.status || 'draft');
 
@@ -3611,7 +3716,7 @@ app.post("/api/reels", (req, res) => {
           hashtags_json = ?, hook_score = ?, retention_estimate = ?, status = ?, 
           video_template_id = ?, video_url = ?, research_dossier_json = coalesce(?, research_dossier_json),
           audit_json = coalesce(?, audit_json), updated_at = ?
-      WHERE id = ?
+      WHERE id = ? AND user_id = ?
     `).run(
       reel.title,
       reel.niche || 'Tech',
@@ -3628,17 +3733,19 @@ app.post("/api/reels", (req, res) => {
       reel.researchDossier ? JSON.stringify(reel.researchDossier) : null,
       reel.audit ? JSON.stringify(reel.audit) : null,
       new Date().toISOString(),
-      reel.id
+      reel.id,
+      userId
     );
   } else {
     db.prepare(`
       INSERT INTO reels (
-        id, title, niche, duration, audio_json, scenes_json, caption, hashtags_json,
+        id, user_id, title, niche, duration, audio_json, scenes_json, caption, hashtags_json,
         hook_score, retention_estimate, status, video_template_id, video_url,
         research_dossier_json, audit_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       reel.id,
+      userId,
       reel.title,
       reel.niche || 'Tech',
       reel.duration || 8,
@@ -3687,13 +3794,14 @@ app.post("/api/reels", (req, res) => {
 
     const existingJob = db.prepare(`
       SELECT id FROM background_jobs 
-      WHERE job_type = 'PUBLISH_SCHEDULED_REEL' 
+      WHERE user_id = ?
+        AND job_type = 'PUBLISH_SCHEDULED_REEL' 
         AND json_extract(payload_json, '$.reelId') = ? 
         AND status IN ('pending', 'processing')
-    `).get(reel.id) as any;
+    `).get(userId, reel.id) as any;
 
     if (!existingJob) {
-      const jobId = enqueueJob('PUBLISH_SCHEDULED_REEL', { reelId: reel.id }, runAt);
+      const jobId = enqueueJob('PUBLISH_SCHEDULED_REEL', { reelId: reel.id, userId }, runAt);
       console.log(`[Schedule Pipeline] Enqueued scheduled publish job ${jobId} for reel "${reel.title}" to run at ${runAt.toISOString()}`);
     }
 
@@ -3710,8 +3818,10 @@ app.post("/api/reels", (req, res) => {
 
 // DELETE /api/reels/:id
 app.delete("/api/reels/:id", (req, res) => {
+  const userId = getCurrentUserId();
   const { id } = req.params;
-  const reel = db.prepare('SELECT * FROM reels WHERE id = ?').get(id) as any;
+  const reel = db.prepare('SELECT * FROM reels WHERE id = ? AND user_id = ?').get(id, userId) as any;
+  if (!reel) return res.status(404).json({ success: false, error: 'Reel not found.' });
   if (reel?.video_url) {
     try {
       const match = reel.video_url.match(/\/media\/reels\/([^?#]+)/);
@@ -3724,20 +3834,22 @@ app.delete("/api/reels/:id", (req, res) => {
       console.warn(`[Delete Reel] Could not remove video file:`, e);
     }
   }
-  db.prepare('DELETE FROM reels WHERE id = ?').run(id);
+  db.prepare('DELETE FROM reels WHERE id = ? AND user_id = ?').run(id, userId);
   db.prepare(`
     DELETE FROM background_jobs 
-    WHERE job_type = 'PUBLISH_SCHEDULED_REEL' 
+    WHERE user_id = ?
+      AND job_type = 'PUBLISH_SCHEDULED_REEL' 
       AND json_extract(payload_json, '$.reelId') = ? 
       AND status IN ('pending', 'processing')
-  `).run(id);
+  `).run(userId, id);
   res.json({ success: true, id });
 });
 
 // POST /api/reels/:id/re-render - Force re-render a reel with fresh voiceover
 app.post("/api/reels/:id/re-render", async (req, res) => {
+  const userId = getCurrentUserId();
   const { id } = req.params;
-  const reel = db.prepare('SELECT * FROM reels WHERE id = ?').get(id) as any;
+  const reel = db.prepare('SELECT * FROM reels WHERE id = ? AND user_id = ?').get(id, userId) as any;
   if (!reel) return res.status(404).json({ success: false, error: 'Reel not found.' });
 
   try {
@@ -3750,7 +3862,7 @@ app.post("/api/reels/:id/re-render", async (req, res) => {
 
     console.log(`[Reel Re-render] Force re-rendering video for reel "${parsedReel.title}" (${id}) with authentic voiceover...`);
     const videoUrl = await renderReelVideo(parsedReel, { forceReRender: true });
-    const updated = db.prepare('SELECT * FROM reels WHERE id = ?').get(id) as any;
+    const updated = db.prepare('SELECT * FROM reels WHERE id = ? AND user_id = ?').get(id, userId) as any;
 
     res.json({
       success: true,
@@ -3771,8 +3883,9 @@ app.post("/api/reels/:id/re-render", async (req, res) => {
 
 // GET /api/reels/:id/syndication - Multi-platform metadata for YouTube Shorts and TikTok
 app.get("/api/reels/:id/syndication", async (req, res) => {
+  const userId = getCurrentUserId();
   const { id } = req.params;
-  const reel = db.prepare('SELECT * FROM reels WHERE id = ?').get(id) as any;
+  const reel = db.prepare('SELECT * FROM reels WHERE id = ? AND user_id = ?').get(id, userId) as any;
   if (!reel) return res.status(404).json({ success: false, error: 'Reel not found.' });
 
   try {
@@ -3786,8 +3899,9 @@ app.get("/api/reels/:id/syndication", async (req, res) => {
 
 // POST /api/reels/:id/generate-cover - Generate automated high-CTR 9:16 cover/thumbnail
 app.post("/api/reels/:id/generate-cover", async (req, res) => {
+  const userId = getCurrentUserId();
   const { id } = req.params;
-  const reel = db.prepare('SELECT * FROM reels WHERE id = ?').get(id) as any;
+  const reel = db.prepare('SELECT * FROM reels WHERE id = ? AND user_id = ?').get(id, userId) as any;
   if (!reel) return res.status(404).json({ success: false, error: 'Reel not found.' });
 
   try {
@@ -3802,7 +3916,7 @@ app.post("/api/reels/:id/generate-cover", async (req, res) => {
       videoPath: (videoPath && fs.existsSync(videoPath)) ? videoPath : undefined
     });
 
-    const updated = db.prepare('SELECT * FROM reels WHERE id = ?').get(id) as any;
+    const updated = db.prepare('SELECT * FROM reels WHERE id = ? AND user_id = ?').get(id, userId) as any;
     res.json({ success: true, coverPath: cover.coverPath, coverUrl: cover.coverUrl, reel: updated });
   } catch (err: any) {
     console.error(`[Cover Generator] Error generating cover for ${id}:`, err);
@@ -3822,33 +3936,37 @@ async function seedInstantFirstComment(
   if (!mediaId || !account?.access_token) return null;
   try {
     const persona = getActivePersona();
+    const isDocNiche = /untold|archive|mystery|history|classified|declassified|unexplained/i.test(`${persona.brand} ${persona.niche}`);
     let commentMessage = format === 'carousel'
-      ? `Save this file for your investigation 📌 Comment 'ARCHIVE' below for the full declassified document file 📜 What is your theory on this? 👇`
+      ? (isDocNiche
+          ? `Save this file for your investigation 📌 Comment 'ARCHIVE' below for the full declassified document file 📜 What is your theory on this? 👇`
+          : `Save this breakdown for later 📌 What part stood out most to you? Drop your take below 👇`)
       : pollContext?.question && pollContext?.optionA && pollContext?.optionB
-      ? `📊 COMMUNITY POLL: ${pollContext.question}\n[A] ${pollContext.optionA}\n[B] ${pollContext.optionB}\n\n👇 Drop [A] or [B] below! What's your theory? 📜`
-      : `📊 COMMUNITY POLL: What do you believe actually occurred?\n[A] Official recorded explanation\n[B] Classified information was concealed\n\n👇 Drop [A] or [B] below! What's your theory? 📜`;
+      ? `📊 COMMUNITY POLL: ${pollContext.question}\n[A] ${pollContext.optionA}\n[B] ${pollContext.optionB}\n\n👇 Drop [A] or [B] below! What's your take?`
+      : (isDocNiche
+          ? `📊 COMMUNITY POLL: What do you believe actually occurred?\n[A] Official recorded explanation\n[B] Classified information was concealed\n\n👇 Drop [A] or [B] below! What's your theory? 📜`
+          : `📊 COMMUNITY POLL: Where do you stand on this?\n[A] Agree completely\n[B] Different perspective\n\n👇 Drop [A] or [B] below! What's your take?`);
 
     if (hasGeminiKey()) {
       try {
         const ctaPrompt = format === 'reel'
-          ? `You are ${persona.brand} (${persona.handle}), an elite documentary archive channel dedicated to "${persona.niche}".
-Write ONE high-converting COMMUNITY POLL comment to pin as the first comment on our new Instagram Reel about: "${String(topicOrTitle || 'Untold World Mystery').slice(0, 100)}".
+          ? `You are ${persona.brand} (${persona.handle}), a high-growth Instagram creator channel in the "${persona.niche}" niche.
+Write ONE high-converting COMMUNITY POLL comment to pin as the first comment on our new Instagram Reel about: "${String(topicOrTitle || persona.niche).slice(0, 100)}".
 ${pollContext?.question ? `Topic dilemma context: Question: "${pollContext.question}". Option A: "${pollContext.optionA}". Option B: "${pollContext.optionB}".` : ''}
 
 Format rules:
-1. Start with: 📊 COMMUNITY POLL: [Intriguing 1-line question related to the mystery]?
-2. Next line: [A] [First perspective/theory]
-3. Next line: [B] [Second opposing perspective/theory]
-4. Final line: 👇 Drop [A] or [B] below! (Add a compelling call-to-action e.g. "Drop [A] or [B] below • Comment your theory for the unredacted files 📜")
-5. Max 35 words. Strictly NO hashtags. Strictly NO mentions of AI, code, or bots.
+1. Start with: 📊 COMMUNITY POLL: [Intriguing 1-line question related to the topic]?
+2. Next line: [A] [First perspective/option]
+3. Next line: [B] [Second opposing perspective/option]
+4. Final line: 👇 Drop [A] or [B] below!
+5. Max 35 words. Strictly NO hashtags. Strictly NO mentions of bots or automation.
 6. Return ONLY the raw formatted comment text directly.`
-          : `You are ${persona.brand} (${persona.handle}), an elite documentary archive channel dedicated to "${persona.niche}".
-Write ONE high-curiosity, engaging author comment to pin as the first comment on our new Instagram carousel about: "${String(topicOrTitle || 'Untold World Mystery').slice(0, 100)}".
+          : `You are ${persona.brand} (${persona.handle}), a high-growth Instagram creator channel in the "${persona.niche}" niche.
+Write ONE high-curiosity, engaging author comment to pin as the first comment on our new Instagram carousel about: "${String(topicOrTitle || persona.niche).slice(0, 100)}".
 Rules:
-1. Curiosity discussion hook or keyword prompt (e.g. "Comment 'ARCHIVE' below for the declassified documents 📜" or "Did they cover this up, or is there an explanation? Drop your theory 👇").
-2. Ask everyday viewers, history buffs, and mystery enthusiasts an intriguing, thought-provoking question.
-3. Max 25 words. Strictly NO hashtags. Strictly NO AI, tech tool, or coding mentions.
-4. Return ONLY the raw comment string directly.`;
+1. Ask everyday viewers in this niche an intriguing, thought-provoking question.
+2. Max 25 words. Strictly NO hashtags.
+3. Return ONLY the raw comment string directly.`;
 
         const res = await ai.models.generateContent({
           model: 'gemini-3-flash-preview',
@@ -3889,14 +4007,16 @@ async function publishReelInternal(
   const reelId = rawReel?.id;
   const dbReel = reelId ? (db.prepare('SELECT * FROM reels WHERE id = ?').get(reelId) as any) : null;
   const currentReel = dbReel || rawReel;
+  const ownerUserId = currentReel?.user_id || accountParam?.user_id || getCurrentUserId();
 
-  // Resolve destination credentials
-  let account: any = null;
-  try {
-    account = await ensureInstagramConnected(accountParam);
-  } catch {
-    // Instagram may be unconfigured if only publishing to Facebook
-  }
+  return runWithUserContext(ownerUserId, async () => {
+    // Resolve destination credentials for this user
+    let account: any = null;
+    try {
+      account = await ensureInstagramConnected(accountParam || getActiveAccount(ownerUserId));
+    } catch {
+      // Instagram may be unconfigured if only publishing to Facebook
+    }
   const isIgConfigured = Boolean(account?.is_connected && account?.access_token && account?.account_id);
 
   const fbPageConn = getFacebookPageConnection();
@@ -4391,8 +4511,8 @@ async function publishReelInternal(
     );
 
     if (igOutcome?.success && needsInstagram && igOutcome.id) {
-      enqueueJob('SYNC_INSTAGRAM_INSIGHTS', { reelId: reel.id, mediaId: igOutcome.id });
-      enqueueJob('SYNC_MEDIA_COMMENTS', { mediaId: igOutcome.id });
+      enqueueJob('SYNC_INSTAGRAM_INSIGHTS', { reelId: reel.id, mediaId: igOutcome.id, userId: ownerUserId });
+      enqueueJob('SYNC_MEDIA_COMMENTS', { mediaId: igOutcome.id, userId: ownerUserId });
       let pollContext: { question?: string; optionA?: string; optionB?: string } | undefined;
       try {
         const parsedScenes = JSON.parse(reel.scenes_json || '[]');
@@ -4407,7 +4527,7 @@ async function publishReelInternal(
       } catch {}
       seedInstantFirstComment(igOutcome.id, reel.title || reel.caption || 'AI Reel', 'reel', account, pollContext).catch(() => {});
     }
-    enqueueJob('ANALYTICS_STRATEGY_FEEDBACK', { reelId: reel.id });
+    enqueueJob('ANALYTICS_STRATEGY_FEEDBACK', { reelId: reel.id, userId: ownerUserId });
 
     console.log(`[Reel Multi-Publish] ✅ Published successfully. Live platforms: [${totalPublishedPlatforms.join(', ')}]`);
     runStorageSweep().catch(e => console.warn('[Storage Retention] Post-publish storage sweep warning:', e));
@@ -4474,6 +4594,7 @@ async function publishReelInternal(
       activePublishingReels.delete(reelId);
     }
   }
+  });
 }
 
 // Internal helper for publishing an Instagram carousel post
@@ -4506,7 +4627,8 @@ async function publishCarouselInternal(rawPost: any, accountParam?: any) {
 
   try {
     const post = currentPost;
-    const account = accountParam || (db.prepare('SELECT account_id, access_token, is_connected FROM account_connections WHERE id = ?').get('instagram_primary') as any);
+    const ownerUserId = post.user_id || getCurrentUserId();
+    const account = accountParam || getActiveAccount(ownerUserId);
     if (!account?.is_connected || !account?.access_token || !account?.account_id) {
       throw new Error("Instagram account not connected. Please connect your Meta Instagram Account in Settings before publishing.");
     }
@@ -4582,12 +4704,13 @@ async function publishCarouselInternal(rawPost: any, accountParam?: any) {
 // POST /api/carousel/convert-to-reel - 1-Click Autonomous Conversion of Carousel into Kinetic 9:16 Reel
 app.post("/api/carousel/convert-to-reel", async (req, res) => {
   try {
+    const userId = getCurrentUserId();
     const { postId } = req.body || {};
     if (!postId) {
       return res.status(400).json({ success: false, error: "Missing postId parameter" });
     }
 
-    const post = db.prepare('SELECT * FROM posts WHERE id = ?').get(postId) as any;
+    const post = db.prepare('SELECT * FROM posts WHERE id = ? AND user_id = ?').get(postId, userId) as any;
     if (!post) {
       return res.status(404).json({ success: false, error: `Carousel post "${postId}" not found.` });
     }
@@ -4658,10 +4781,11 @@ app.post("/api/carousel/convert-to-reel", async (req, res) => {
     // Insert into reels table
     db.prepare(`
       INSERT INTO reels (
-        id, title, niche, caption, hashtags_json, status, scenes_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'rendering', ?, ?, ?)
+        id, user_id, title, niche, caption, hashtags_json, status, scenes_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'rendering', ?, ?, ?)
     `).run(
       newReelId,
+      userId,
       newReel.title,
       newReel.niche,
       newReel.caption,
@@ -4674,7 +4798,7 @@ app.post("/api/carousel/convert-to-reel", async (req, res) => {
     // Trigger video rendering pipeline
     console.log(`[Carousel-to-Reel] Initiating kinetic video composite for "${newReel.title}"...`);
     const videoUrl = await renderReelVideo(newReel);
-    const finalReel = db.prepare('SELECT * FROM reels WHERE id = ?').get(newReelId) as any;
+    const finalReel = db.prepare('SELECT * FROM reels WHERE id = ? AND user_id = ?').get(newReelId, userId) as any;
 
     res.json({
       success: true,
@@ -4695,10 +4819,11 @@ app.post("/api/carousel/convert-to-reel", async (req, res) => {
 
 // POST /api/reels/publish-now - Render and publish Reel immediately (Instagram, Facebook Page, or multi-platform)
 app.post("/api/reels/publish-now", async (req, res) => {
+  const userId = getCurrentUserId();
   const { reelId, destination } = req.body;
   if (!reelId) return res.status(400).json({ success: false, error: "reelId is required." });
 
-  const reel = db.prepare('SELECT * FROM reels WHERE id = ?').get(reelId) as any;
+  const reel = db.prepare('SELECT * FROM reels WHERE id = ? AND user_id = ?').get(reelId, userId) as any;
   if (!reel) return res.status(404).json({ success: false, error: "Reel not found." });
 
   const targetDestinations = (destination === 'facebook_page' || destination === 'instagram' || destination === 'facebook_account' || destination === 'youtube' || destination === 'tiktok')
@@ -4742,10 +4867,11 @@ app.post("/api/reels/publish-now", async (req, res) => {
 
 // POST /api/reels/publish-facebook - Publish or sync an existing reel specifically to connected Facebook Page
 app.post("/api/reels/publish-facebook", async (req, res) => {
+  const userId = getCurrentUserId();
   const { reelId } = req.body;
   if (!reelId) return res.status(400).json({ success: false, error: "reelId is required." });
 
-  const reel = db.prepare('SELECT * FROM reels WHERE id = ?').get(reelId) as any;
+  const reel = db.prepare('SELECT * FROM reels WHERE id = ? AND user_id = ?').get(reelId, userId) as any;
   if (!reel) return res.status(404).json({ success: false, error: "Reel not found." });
 
   const fbPageConn = getFacebookPageConnection();
@@ -4778,10 +4904,11 @@ app.post("/api/reels/publish-facebook", async (req, res) => {
 
 // POST /api/posts - Save or update carousel post in SQLite
 app.post("/api/posts", (req, res) => {
+  const userId = getCurrentUserId();
   const { post } = req.body || {};
   if (!post || !post.id) return res.status(400).json({ success: false, error: "post payload with id required." });
 
-  const existing = db.prepare('SELECT id, status, ig_media_id FROM posts WHERE id = ?').get(post.id) as any;
+  const existing = db.prepare('SELECT id, status, ig_media_id FROM posts WHERE id = ? AND user_id = ?').get(post.id, userId) as any;
   const isAlreadyPublished = Boolean(existing && (existing.status === 'published' || existing.ig_media_id));
   const resolvedStatus = isAlreadyPublished ? 'published' : (post.status || 'draft');
   const now = new Date().toISOString();
@@ -4791,22 +4918,22 @@ app.post("/api/posts", (req, res) => {
       UPDATE posts
       SET title = ?, niche = ?, format = ?, slides_json = ?, caption = ?, hashtags_json = ?,
           engagement_score = ?, status = ?, scheduled_time = ?, scheduled_platforms_json = ?, updated_at = ?
-      WHERE id = ?
+      WHERE id = ? AND user_id = ?
     `).run(
       post.title, post.niche || 'AI', post.format || 'carousel',
       JSON.stringify(post.slides || []), post.caption || '', JSON.stringify(post.hashtags || []),
       post.engagementScore || 90, resolvedStatus,
       post.scheduledTime || null, JSON.stringify(post.scheduledPlatforms || ['instagram']),
-      now, post.id
+      now, post.id, userId
     );
   } else {
     db.prepare(`
       INSERT INTO posts (
-        id, title, niche, format, slides_json, caption, hashtags_json,
+        id, user_id, title, niche, format, slides_json, caption, hashtags_json,
         engagement_score, status, scheduled_time, scheduled_platforms_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      post.id, post.title, post.niche || 'AI', post.format || 'carousel',
+      post.id, userId, post.title, post.niche || 'AI', post.format || 'carousel',
       JSON.stringify(post.slides || []), post.caption || '', JSON.stringify(post.hashtags || []),
       post.engagementScore || 90, resolvedStatus,
       post.scheduledTime || null, JSON.stringify(post.scheduledPlatforms || ['instagram']),
@@ -4818,8 +4945,10 @@ app.post("/api/posts", (req, res) => {
 
 // DELETE /api/posts/:id
 app.delete("/api/posts/:id", (req, res) => {
+  const userId = getCurrentUserId();
   const { id } = req.params;
-  const post = db.prepare('SELECT * FROM posts WHERE id = ?').get(id) as any;
+  const post = db.prepare('SELECT * FROM posts WHERE id = ? AND user_id = ?').get(id, userId) as any;
+  if (!post) return res.status(404).json({ success: false, error: 'Post not found.' });
   if (post?.slides_json) {
     try {
       const slides = JSON.parse(post.slides_json);
@@ -4837,16 +4966,17 @@ app.delete("/api/posts/:id", (req, res) => {
       console.warn(`[Delete Post] Could not remove slide files:`, e);
     }
   }
-  db.prepare('DELETE FROM posts WHERE id = ?').run(id);
+  db.prepare('DELETE FROM posts WHERE id = ? AND user_id = ?').run(id, userId);
   res.json({ success: true, id });
 });
 
 // POST /api/posts/publish-now - Render and publish Instagram Carousel
 app.post("/api/posts/publish-now", async (req, res) => {
+  const userId = getCurrentUserId();
   const { postId } = req.body;
   if (!postId) return res.status(400).json({ success: false, error: "postId is required." });
 
-  const post = db.prepare('SELECT * FROM posts WHERE id = ?').get(postId) as any;
+  const post = db.prepare('SELECT * FROM posts WHERE id = ? AND user_id = ?').get(postId, userId) as any;
   if (!post) return res.status(404).json({ success: false, error: "Post not found." });
 
   if (post.status === 'published' || Boolean(post.ig_media_id)) {
@@ -4859,7 +4989,7 @@ app.post("/api/posts/publish-now", async (req, res) => {
     });
   }
 
-  const account = db.prepare('SELECT * FROM account_connections WHERE id = ?').get('instagram_primary') as any;
+  const account = getActiveAccount(userId);
   if (!account?.is_connected || !account?.access_token || !account?.account_id) {
     return res.status(400).json({
       success: false,
@@ -4889,30 +5019,33 @@ app.post("/api/posts/publish-now", async (req, res) => {
 
 // POST /api/comments - Add or update comment in SQLite
 app.post("/api/comments", (req, res) => {
+  const userId = getCurrentUserId();
   const { comment } = req.body || {};
   if (!comment || !comment.id) return res.status(400).json({ success: false, error: "comment payload required." });
 
-  const existing = db.prepare('SELECT id FROM comments_inbox WHERE id = ?').get(comment.id);
+  const existing = db.prepare('SELECT id FROM comments_inbox WHERE id = ? AND user_id = ?').get(comment.id, userId);
   const now = new Date().toISOString();
   if (existing) {
     db.prepare(`
       UPDATE comments_inbox
       SET reply_status = ?, reply_text = ?, automated_dm_sent = ?
-      WHERE id = ?
+      WHERE id = ? AND user_id = ?
     `).run(
       comment.replyStatus || 'pending',
       comment.replyText || null,
       comment.automatedDmSent ? 1 : 0,
-      comment.id
+      comment.id,
+      userId
     );
   } else {
     db.prepare(`
       INSERT INTO comments_inbox (
-        id, ig_comment_id, ig_media_id, author_username, comment_text,
+        id, user_id, ig_comment_id, ig_media_id, author_username, comment_text,
         timestamp, sentiment, reply_status, reply_text, automated_dm_sent, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       comment.id,
+      userId,
       comment.id,
       comment.ig_media_id || null,
       comment.authorHandle || comment.author || '@user',
@@ -4931,7 +5064,8 @@ app.post("/api/comments", (req, res) => {
 // POST /api/comments/sync - Pull real live comments from Instagram via Meta Graph API
 app.post("/api/comments/sync", async (req, res) => {
   try {
-    const account = getActiveAccount();
+    const userId = getCurrentUserId();
+    const account = getActiveAccount(userId);
     if (!account?.is_connected || !account?.access_token || !account?.account_id) {
       return res.status(400).json({ success: false, error: "Instagram account not connected." });
     }
@@ -4951,12 +5085,13 @@ app.post("/api/comments/sync", async (req, res) => {
               for (const c of commentsData.data) {
                 const insertStmt = db.prepare(`
                   INSERT OR IGNORE INTO comments_inbox (
-                    id, ig_comment_id, ig_media_id, author_username, comment_text,
+                    id, user_id, ig_comment_id, ig_media_id, author_username, comment_text,
                     timestamp, sentiment, reply_status, reply_text, automated_dm_sent, created_at
-                  ) VALUES (?, ?, ?, ?, ?, ?, 'positive', 'pending', null, 0, ?)
+                  ) VALUES (?, ?, ?, ?, ?, ?, ?, 'positive', 'pending', null, 0, ?)
                 `);
                 const info = insertStmt.run(
-                  `comm-${c.id}`,
+                  `comm-${userId}-${c.id}`,
+                  userId,
                   c.id,
                   m.id,
                   `@${c.username || 'user'}`,
@@ -4974,7 +5109,7 @@ app.post("/api/comments/sync", async (req, res) => {
       }
     }
 
-    const state = getDatabaseState();
+    const state = getDatabaseState(userId);
     res.json({
       success: true,
       syncedCount,
@@ -5374,6 +5509,7 @@ app.get("/api/leads/dms", (_req, res) => {
 // POST /api/leads/dms/update - Update lead status or email
 app.post("/api/leads/dms/update", (req, res) => {
   try {
+    const userId = getCurrentUserId();
     const { id, status, leadEmail } = req.body || {};
     if (!id) return res.status(400).json({ success: false, error: "Lead ID is required" });
     const now = new Date().toISOString();
@@ -5382,8 +5518,8 @@ app.post("/api/leads/dms/update", (req, res) => {
         status = COALESCE(?, status),
         lead_email = COALESCE(?, lead_email),
         updated_at = ?
-      WHERE id = ?
-    `).run(status || null, leadEmail || null, now, id);
+      WHERE id = ? AND user_id = ?
+    `).run(status || null, leadEmail || null, now, id, userId);
     res.json({ success: true, message: "Lead updated successfully" });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || String(err) });
@@ -5456,11 +5592,12 @@ app.post("/api/triggers/simulate", async (req, res) => {
     const replyMsg = trigger.public_reply_template || `⚡ Sent! Check your Instagram Direct Messages for the ${trigger.resource_name}!`;
 
     // Record simulated comment in inbox
+    const userId = getCurrentUserId();
     db.prepare(`
       INSERT OR REPLACE INTO comments_inbox (
-        id, ig_comment_id, ig_media_id, author_username, comment_text, timestamp, sentiment, reply_status, reply_text, automated_dm_sent, dm_keyword_triggered, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'positive', 'replied', ?, 1, ?, ?)
-    `).run(`comm-${commentId}`, commentId, mId, authorUsername, commentText, new Date().toISOString(), replyMsg, trigger.keyword, new Date().toISOString());
+        id, user_id, ig_comment_id, ig_media_id, author_username, comment_text, timestamp, sentiment, reply_status, reply_text, automated_dm_sent, dm_keyword_triggered, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'positive', 'replied', ?, 1, ?, ?)
+    `).run(`comm-${userId}-${commentId}`, userId, commentId, mId, authorUsername, commentText, new Date().toISOString(), replyMsg, trigger.keyword, new Date().toISOString());
 
     // Dispatch DM conversation lead
     const dmResult = await processDmConversation(`sim-user-${author}`, author, trigger.message_template);
@@ -5712,16 +5849,14 @@ Return JSON ONLY:
 app.post("/api/agent/auto-reply", async (req, res) => {
   const { commentText, postTitle, authorHandle } = req.body || {};
   if (!commentText) return res.status(400).json({ success: false, error: "commentText is required." });
+  const persona = getActivePersona();
 
-  const prompt = `You are SARLX.Ai, an intelligent, helpful AI growth agent responding to an Instagram comment on our theme page.
-Post: "${postTitle || 'AI Technology & Autonomous Systems'}"
+  const prompt = `You are the community manager for ${persona.brand} (${persona.handle}) in the "${persona.niche}" niche, responding to an Instagram comment on your page.
+Post: "${postTitle || persona.niche}"
 Comment from ${authorHandle || 'viewer'}: "${commentText}"
 
-Generate a smart, authentic, helpful reply.
-Keep it concise (1-2 sentences max).
-Do not pretend to be human.
-Be enthusiastic, technically grounded, and encourage building.
-Return JSON ONLY:
+Generate a smart, authentic, engaging reply matching the brand tone (${Array.isArray(persona.toneOfVoice) ? persona.toneOfVoice.join(', ') : 'engaging and insightful'}).
+Keep it concise (1-2 sentences max). Return JSON ONLY:
 {
   "replyText": "Concise authentic reply",
   "intent": "question",
@@ -5750,47 +5885,51 @@ Return JSON ONLY:
 // POST /api/agent/generate-post - Generate high-density carousel post
 app.post("/api/agent/generate-post", async (req, res) => {
   const { topic, niche, format } = req.body || {};
-  const prompt = `You are SARLX.Ai, an elite Instagram Carousel Creator for ${THEME_PAGE_PROFILE.handle} in "${niche || THEME_PAGE_PROFILE.niche}".
-Create an educational high-density multi-slide Instagram Carousel on: "${topic || 'Autonomous AI Architectures'}".
-Must contain 5 informative slides with actionable value.
+  const persona = getActivePersona();
+  const activeHandle = persona.handle || '@creator';
+  const activeNiche = niche || persona.niche || 'Viral Storytelling';
+  const cleanHandleTag = `#${activeHandle.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'creator'}`;
+  const prompt = `You are an elite Instagram Carousel Creator for ${activeHandle} (${persona.brand}) in "${activeNiche}".
+Create an educational high-density multi-slide Instagram Carousel on: "${topic || activeNiche}".
+Must contain 5 informative slides with actionable value for ${persona.audience || 'engaged followers'}.
 Return JSON ONLY:
 {
   "title": "Compelling Title",
   "caption": "Full high-converting Instagram caption with line breaks and call to action",
-  "hashtags": ["#ai", "#agents", "#tech", "#developers", "#build"],
+  "hashtags": ["${cleanHandleTag}", "#instagramgrowth", "#viralcarousel", "#saveforlater", "#explore"],
   "engagementScore": 95,
   "slides": [
     {
       "slideNumber": 1,
       "headline": "Bold Hook Headline",
       "bodyText": "Curiosity gap explanation",
-      "takeaway": "Swipe to unlock the framework →",
+      "takeaway": "Swipe to unlock the breakdown →",
       "theme": "dark"
     },
     {
       "slideNumber": 2,
-      "headline": "Step 1: The Core Mechanism",
-      "bodyText": "Concrete technical explanation",
-      "takeaway": "Key takeaway for developers",
+      "headline": "Step 1: The Core Insight",
+      "bodyText": "Concrete explanation grounded in real facts",
+      "takeaway": "Key takeaway for readers",
       "theme": "indigo"
     },
     {
       "slideNumber": 3,
-      "headline": "Step 2: Practical Implementation",
-      "bodyText": "Real-world utility and implementation",
-      "takeaway": "Why this changes the workflow",
+      "headline": "Step 2: Deeper Context",
+      "bodyText": "Real-world utility and perspective",
+      "takeaway": "Why this matters right now",
       "theme": "purple"
     },
     {
       "slideNumber": 4,
-      "headline": "Step 3: Avoiding Common Traps",
-      "bodyText": "Critical pitfall to avoid",
-      "takeaway": "Efficiency unlocked",
+      "headline": "Step 3: Crucial Detail",
+      "bodyText": "What most people miss",
+      "takeaway": "High-value insight unlocked",
       "theme": "pink"
     },
     {
       "slideNumber": 5,
-      "headline": "Conclusion & Next Steps",
+      "headline": "Conclusion & Discussion",
       "bodyText": "Actionable summary and CTA",
       "takeaway": "Save this post for later 📌",
       "theme": "dark"
@@ -5841,24 +5980,27 @@ app.get("/api/analytics", (req, res) => {
   res.json({ success: true, analytics: state.analytics });
 });
 
-// POST /api/reset - Reset metrics & clean database tables
+// POST /api/reset - Reset metrics & clean database tables for current user
 app.post("/api/reset", (req, res) => {
-  db.prepare(`DELETE FROM reels`).run();
-  db.prepare(`DELETE FROM comments_inbox`).run();
-  db.prepare(`DELETE FROM insights_snapshots`).run();
-  db.prepare(`DELETE FROM autonomous_logs`).run();
-  db.prepare(`DELETE FROM background_jobs`).run();
+  const userId = getCurrentUserId();
+  const ownerFallback = isOwnerUser(userId);
+  db.prepare(`DELETE FROM reels WHERE user_id = ?`).run(userId);
+  db.prepare(`DELETE FROM comments_inbox WHERE user_id = ?`).run(userId);
+  db.prepare(`DELETE FROM insights_snapshots WHERE user_id = ?`).run(userId);
+  db.prepare(`DELETE FROM autonomous_logs WHERE user_id = ?`).run(userId);
+  db.prepare(`DELETE FROM background_jobs WHERE user_id = ?`).run(userId);
+  db.prepare(`DELETE FROM posts WHERE user_id = ?`).run(userId);
   
   db.prepare(`
     UPDATE account_connections 
-    SET account_id = '', username = '@SARLX.Ai', name = 'SARLX.Ai', profile_picture_url = '',
-        biography = '⚡ Autonomous Instagram growth & reach agent for TEXVIC.Ai',
+    SET account_id = '', username = ?, name = ?, profile_picture_url = '',
+        biography = '',
         followers_count = 0, follows_count = 0, media_count = 0, access_token = '', 
         is_connected = 0, updated_at = ?
-    WHERE id = 'instagram_primary'
-  `).run(new Date().toISOString());
+    WHERE user_id = ? AND platform = 'instagram'
+  `).run(ownerFallback ? '@theuntoldarch' : '@creator', ownerFallback ? 'The Untold Archive' : 'Creator Studio', new Date().toISOString(), userId);
 
-  const state = getDatabaseState();
+  const state = getDatabaseState(userId);
   res.json({ success: true, store: state });
 });
 
@@ -6370,7 +6512,7 @@ const CURATED_ARCHIVE_FALLBACKS = [
   }
 ];
 
-function getAllHistoricalTopics(limit = 1000): string[] {
+function getAllHistoricalTopics(limit = 1000, userId: string = getCurrentUserId()): string[] {
   const topics: string[] = [];
   const seen = new Set<string>();
 
@@ -6385,24 +6527,24 @@ function getAllHistoricalTopics(limit = 1000): string[] {
   try {
     // 1. Track concise topic_researched strings from autonomous_logs (skip raw 40-word idea_hook prose that causes false matches)
     const logRows = db.prepare(
-      'SELECT topic_researched FROM autonomous_logs WHERE topic_researched IS NOT NULL ORDER BY timestamp DESC LIMIT ?'
-    ).all(limit) as any[];
+      'SELECT topic_researched FROM autonomous_logs WHERE user_id = ? AND topic_researched IS NOT NULL ORDER BY timestamp DESC LIMIT ?'
+    ).all(userId, limit) as any[];
     for (const r of logRows) {
       if (r.topic_researched) add(r.topic_researched);
     }
 
     // 2. All titles from reels (actual reel headlines)
     const reelRows = db.prepare(
-      'SELECT title FROM reels WHERE status != \'video_failed\' ORDER BY created_at DESC LIMIT ?'
-    ).all(limit) as any[];
+      'SELECT title FROM reels WHERE user_id = ? AND status != \'video_failed\' ORDER BY created_at DESC LIMIT ?'
+    ).all(userId, limit) as any[];
     for (const r of reelRows) {
       if (r.title) add(r.title);
     }
 
     // 3. All titles from posts (carousels)
     const postRows = db.prepare(
-      'SELECT title FROM posts ORDER BY created_at DESC LIMIT ?'
-    ).all(limit) as any[];
+      'SELECT title FROM posts WHERE user_id = ? ORDER BY created_at DESC LIMIT ?'
+    ).all(userId, limit) as any[];
     for (const r of postRows) {
       if (r.title) add(r.title);
     }
@@ -6488,15 +6630,15 @@ function autonomousIdeaQualityIssue(topicInfo: { topic: string; ideaHook: string
   return null;
 }
 
-function getRecentAutonomousTopics(limit = 1000): string[] {
-  return getAllHistoricalTopics(limit);
+function getRecentAutonomousTopics(limit = 1000, userId: string = getCurrentUserId()): string[] {
+  return getAllHistoricalTopics(limit, userId);
 }
 
-function getRecentAutonomousNiches(limit = 10): string[] {
+function getRecentAutonomousNiches(limit = 10, userId: string = getCurrentUserId()): string[] {
   try {
     const rows = db.prepare(
-      `SELECT details_json FROM autonomous_logs WHERE details_json IS NOT NULL AND details_json != '' ORDER BY timestamp DESC LIMIT ?`
-    ).all(limit) as any[];
+      `SELECT details_json FROM autonomous_logs WHERE user_id = ? AND details_json IS NOT NULL AND details_json != '' ORDER BY timestamp DESC LIMIT ?`
+    ).all(userId, limit) as any[];
     const niches: string[] = [];
     for (const row of rows) {
       try {
@@ -6721,7 +6863,7 @@ Respond in JSON:
   };
 }
 
-let isCycleRunning = false;
+const runningCycleUsers = new Set<string>();
 let lastCycleError: string | null = null;
 let lastCycleOutput: any = null;
 
@@ -6738,32 +6880,48 @@ async function checkInternetConnectivity(): Promise<boolean> {
   }
 }
 
-async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any; carousel?: any; log?: any; error?: string }> {
-  if (isCycleRunning) {
-    return { success: false, error: "An autonomous cycle is already in progress." };
+async function runAutonomous24x7Cycle(targetUserId?: string): Promise<{ success: boolean; reel?: any; carousel?: any; log?: any; error?: string }> {
+  const userId = targetUserId || getCurrentUserId();
+  if (runningCycleUsers.has(userId)) {
+    return { success: false, error: "An autonomous cycle is already in progress for this workspace." };
   }
-  isCycleRunning = true;
+  runningCycleUsers.add(userId);
 
+  return runWithUserContext(userId, async () => {
+  const setStage = (stage: string) => {
+    db.prepare(`UPDATE autonomous_config SET current_stage = ?, updated_at = ? WHERE user_id = ?`).run(stage, new Date().toISOString(), userId);
+  };
   try {
-    const configQuery = db.prepare('SELECT * FROM autonomous_config WHERE id = ?');
-    const configRow = configQuery.get('default_config') as any;
+    const configRow = getAutonomousConfigForUser(userId) as any;
+    const persona = getActivePersona();
     const isCustomNiche = configRow?.target_niche && configRow.target_niche !== 'AI Tech & Breakthroughs' && configRow.target_niche !== THEME_PAGE_PROFILE.niche;
 
-    // Dynamically rotate through high-performing content verticals, prioritizing target_niche if set
-    const recentNiches = getRecentAutonomousNiches(5);
+    // Dynamically rotate through verticals or tailor to user's custom niche
+    const recentNiches = getRecentAutonomousNiches(5, userId);
     let activeVertical = selectDynamicVertical(recentNiches);
     if (configRow?.target_niche) {
       const matched = CONTENT_VERTICALS.find(v => v.niche.toLowerCase() === configRow.target_niche.toLowerCase());
       if (matched) {
         activeVertical = matched;
+      } else if (!isOwnerUser(userId)) {
+        activeVertical = {
+          ...activeVertical,
+          id: `custom-${userId}`,
+          niche: configRow.target_niche,
+          badge: persona.brand || 'CREATOR',
+          pillars: persona.contentPillars?.length
+            ? persona.contentPillars.map((p: any) => typeof p === 'string' ? p : String(p?.niche || configRow.target_niche))
+            : [configRow.target_niche],
+          visualAesthetic: persona.visualDirection || activeVertical.visualAesthetic
+        };
       }
     }
     const niche = isCustomNiche ? configRow.target_niche : activeVertical.niche;
 
     // Stage 1: Research from internet
-    db.prepare(`UPDATE autonomous_config SET current_stage = 'researching_web', updated_at = ? WHERE id = 'default_config'`).run(new Date().toISOString());
-    console.log(`[Autonomous 24x7 Engine] Step 1/4: Researching vertical "${activeVertical.niche}" [${activeVertical.badge}]...`);
-    const recentTopics = getRecentAutonomousTopics(1000);
+    setStage('researching_web');
+    console.log(`[Autonomous 24x7 Engine] [${userId}] Step 1/4: Researching vertical "${activeVertical.niche}" [${activeVertical.badge}]...`);
+    const recentTopics = getRecentAutonomousTopics(1000, userId);
     let topicInfo: { topic: string; ideaHook: string; webSources: string[]; dossier?: ResearchDossier } | null = null;
     let lastQualityIssue = 'unknown quality issue';
 
@@ -6780,29 +6938,62 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
     }
 
     if (!topicInfo) {
-      console.warn(`[Autonomous 24x7 Engine] ⚠️ Web research candidate flagged similarity after 3 attempts (${lastQualityIssue}). Falling back to fresh curated historical discovery...`);
-      const fallbackSubject = getCuratedArchivalFallback(recentTopics, activeVertical);
-      topicInfo = {
-        topic: fallbackSubject.topic,
-        ideaHook: fallbackSubject.hook,
-        webSources: ['National Archives and Records Administration', 'Smithsonian Institution', 'British Museum Records'],
-        dossier: {
-          subject: fallbackSubject.topic,
-          pillar: activeVertical.niche,
-          centralPremise: fallbackSubject.hook,
-          verifiedFacts: fallbackSubject.facts,
-          uncertaintiesOrLimits: ['Declassified documentation verified against historical archives.'],
-          citations: [{
-            sourceName: 'Archival Historical Index',
-            institutionOrPublisher: 'Official National Archive Records',
-            sourceType: 'archive',
-            claimSupported: fallbackSubject.topic
-          }],
-          verificationStatus: 'documented_historical',
-          isLiveGrounded: false,
-          notes: 'Curated historical archive fallback'
-        }
-      };
+      console.warn(`[Autonomous 24x7 Engine] ⚠️ Web research candidate flagged similarity after 3 attempts (${lastQualityIssue}). Using niche-grounded fallback...`);
+      const isDocNiche = /untold|archive|mystery|history|classified|declassified|unexplained/i.test(`${persona.brand} ${niche}`);
+      if (isDocNiche) {
+        const fallbackSubject = getCuratedArchivalFallback(recentTopics, activeVertical);
+        topicInfo = {
+          topic: fallbackSubject.topic,
+          ideaHook: fallbackSubject.hook,
+          webSources: ['National Archives and Records Administration', 'Smithsonian Institution', 'British Museum Records'],
+          dossier: {
+            subject: fallbackSubject.topic,
+            pillar: activeVertical.niche,
+            centralPremise: fallbackSubject.hook,
+            verifiedFacts: fallbackSubject.facts,
+            uncertaintiesOrLimits: ['Declassified documentation verified against historical archives.'],
+            citations: [{
+              sourceName: 'Archival Historical Index',
+              institutionOrPublisher: 'Official National Archive Records',
+              sourceType: 'archive',
+              claimSupported: fallbackSubject.topic
+            }],
+            verificationStatus: 'documented_historical',
+            isLiveGrounded: false,
+            notes: 'Curated historical archive fallback'
+          }
+        };
+      } else {
+        const pillarList: string[] = (persona.contentPillars && persona.contentPillars.length > 0)
+          ? persona.contentPillars.map((p: any) => typeof p === 'string' ? p : String(p?.niche || niche))
+          : [niche];
+        const chosenPillar = pillarList.find(p => !recentTopics.some(t => isTopicDuplicate(p, t))) || `${niche} — High-Impact Framework ${new Date().toISOString().slice(5, 10)}`;
+        topicInfo = {
+          topic: chosenPillar,
+          ideaHook: `What top performers in ${niche} know about ${chosenPillar} that most beginners miss.`,
+          webSources: [`${persona.brand || 'Creator'} Editorial Knowledge Base`],
+          dossier: {
+            subject: chosenPillar,
+            pillar: niche,
+            centralPremise: `Actionable breakdown on ${chosenPillar} tailored for ${persona.audience || 'creators'}.`,
+            verifiedFacts: [
+              `${chosenPillar} directly addresses the core pain points of ${persona.audience || 'modern audiences'}.`,
+              `Clear step-by-step storytelling within 20-30 seconds boosts retention and saves.`,
+              `Practical examples improve viewer engagement and comment discussion.`
+            ],
+            uncertaintiesOrLimits: ['Generated from creator persona & niche knowledge base.'],
+            citations: [{
+              sourceName: persona.brand || 'Creator Brief',
+              institutionOrPublisher: 'Channel Content DNA',
+              sourceType: 'archive',
+              claimSupported: chosenPillar
+            }],
+            verificationStatus: 'documented_historical',
+            isLiveGrounded: false,
+            notes: 'Persona niche fallback'
+          }
+        };
+      }
     }
 
     if (!topicInfo) {
@@ -6810,22 +7001,17 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
     }
 
     // Stage 2: Ideating hook
-    db.prepare(`UPDATE autonomous_config SET current_stage = 'ideating_hook', updated_at = ? WHERE id = 'default_config'`).run(new Date().toISOString());
-    console.log(`[Autonomous 24x7 Engine] Step 2/4: Formulating 3-second pattern interrupt hook: "${topicInfo.ideaHook.slice(0, 60)}..."`);
+    setStage('ideating_hook');
+    console.log(`[Autonomous 24x7 Engine] [${userId}] Step 2/4: Formulating 3-second pattern interrupt hook: "${topicInfo.ideaHook.slice(0, 60)}..."`);
 
     // Compute live strategy feedback to guide generation
-    const strategy = computeStrategyFeedback();
+    const strategy = computeStrategyFeedback(userId);
 
     // Determine content format:
-    // Cold-Start Priority Controller:
-    // When an account has < 250 followers, Meta's algorithm distributes Carousels only to existing followers (resulting in 0 reach).
-    // Reels are the only format algorithmically recommended to non-followers on the Reels tab ('For You' feed).
-    // Therefore, in cold-start mode we enforce an 80-85% Reels priority (4 Reels : 1 Carousel ratio).
-    const accountRow = db.prepare('SELECT followers_count FROM account_connections WHERE id = ?').get('instagram_primary') as any;
-    const followersCount = Number(accountRow?.followers_count || 0);
+    const activeIgAcc = getActiveAccount(userId);
+    const followersCount = Number(activeIgAcc?.followers_count || 0);
 
     // Format selection controller:
-    // User mandate: Focus on Reels only. Do NOT post carousels for now.
     const formatPreference = String(configRow?.format_preference || 'reels_only').toLowerCase();
     let targetFormat: 'reel' | 'carousel' = 'reel';
 
@@ -6841,7 +7027,7 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
     // FORMAT: CAROUSEL POST
     // ========================================================
     if ((targetFormat as string) === 'carousel') {
-      db.prepare(`UPDATE autonomous_config SET current_stage = 'generating_carousel', updated_at = ? WHERE id = 'default_config'`).run(new Date().toISOString());
+      setStage('generating_carousel');
       console.log(`[Autonomous 24x7 Engine] Step 3/5: Synthesizing multi-slide carousel framework with strategy feedback...`);
 
       const carousel = await generateAutonomousCarouselWithStrategy(topicInfo, niche, strategy, activeVertical);
@@ -6849,11 +7035,12 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
       // Save into posts table
       db.prepare(`
         INSERT INTO posts (
-          id, title, niche, format, slides_json, caption, hashtags_json,
+          id, user_id, title, niche, format, slides_json, caption, hashtags_json,
           engagement_score, status, scheduled_time, scheduled_platforms_json, created_at, updated_at
-        ) VALUES (?, ?, ?, 'carousel', ?, ?, ?, ?, 'rendering', null, '["instagram"]', ?, ?)
+        ) VALUES (?, ?, ?, ?, 'carousel', ?, ?, ?, ?, 'rendering', null, '["instagram"]', ?, ?)
       `).run(
         carousel.id,
+        userId,
         carousel.title,
         carousel.niche,
         JSON.stringify(carousel.slides),
@@ -6864,7 +7051,7 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
         new Date().toISOString()
       );
 
-      db.prepare(`UPDATE autonomous_config SET current_stage = 'rendering_carousel_slides', updated_at = ? WHERE id = 'default_config'`).run(new Date().toISOString());
+      setStage('rendering_carousel_slides');
       console.log(`[Autonomous 24x7 Engine] Step 4/5: Rendering ${carousel.slides.length} slides for carousel "${carousel.title}"...`);
 
       const renderedSlides = await renderCarouselPostSlides({
@@ -6882,13 +7069,13 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
       const fullCaption = `${carousel.caption || carousel.title}${hashtagStr ? `\n\n${hashtagStr}` : ''}`;
 
       // Check Instagram account connected
-      const account = db.prepare('SELECT account_id, access_token, is_connected FROM account_connections WHERE id = ?').get('instagram_primary') as any;
+      const account = getActiveAccount(userId);
       if (!account?.is_connected || !account?.account_id || !account?.access_token) {
-        db.prepare(`UPDATE posts SET status = 'saved', updated_at = ? WHERE id = ?`).run(new Date().toISOString(), carousel.id);
+        db.prepare(`UPDATE posts SET status = 'saved', updated_at = ? WHERE id = ? AND user_id = ?`).run(new Date().toISOString(), carousel.id, userId);
         throw new Error("Instagram is not connected. Carousel saved as draft.");
       }
 
-      db.prepare(`UPDATE autonomous_config SET current_stage = 'publishing', updated_at = ? WHERE id = 'default_config'`).run(new Date().toISOString());
+      setStage('publishing');
       console.log(`[Autonomous 24x7 Engine] Step 5/5: Publishing Carousel to Instagram (Account: ${account.account_id})...`);
 
       const pubResult = await publishCarouselToInstagram(
@@ -6901,7 +7088,7 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
       );
 
       if (!pubResult.success) {
-        db.prepare(`UPDATE posts SET status = 'failed', updated_at = ? WHERE id = ?`).run(new Date().toISOString(), carousel.id);
+        db.prepare(`UPDATE posts SET status = 'failed', updated_at = ? WHERE id = ? AND user_id = ?`).run(new Date().toISOString(), carousel.id, userId);
         throw new Error(pubResult.error || "Carousel publication to Instagram failed.");
       }
 
@@ -6909,22 +7096,24 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
       db.prepare(`
         UPDATE posts
         SET status = 'published', ig_media_id = ?, permalink = ?, publish_timestamp = ?, updated_at = ?
-        WHERE id = ?
+        WHERE id = ? AND user_id = ?
       `).run(
         pubResult.mediaId || null,
         pubResult.permalink || null,
         publishedAt,
         publishedAt,
-        carousel.id
+        carousel.id,
+        userId
       );
 
-      const logId = `log-${Date.now()}`;
+      const logId = `log-${userId}-${Date.now()}`;
       db.prepare(`
         INSERT INTO autonomous_logs (
-          id, timestamp, topic_researched, web_sources_json, idea_hook, reel_id, ig_media_id, status, reach_gained, views_gained, details_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'published', 0, 0, ?)
+          id, user_id, timestamp, topic_researched, web_sources_json, idea_hook, reel_id, ig_media_id, status, reach_gained, views_gained, details_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'published', 0, 0, ?)
       `).run(
         logId,
+        userId,
         publishedAt,
         topicInfo.topic,
         JSON.stringify(topicInfo.webSources),
@@ -6940,15 +7129,15 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
         })
       );
 
-      const intervalMinutes = Math.max(15, Number((db.prepare('SELECT interval_minutes FROM autonomous_config WHERE id = ?').get('default_config') as any)?.interval_minutes || 480));
+      const intervalMinutes = Math.max(15, Number(configRow?.interval_minutes || 480));
       const nextRun = new Date(Date.now() + intervalMinutes * 60000).toISOString();
 
-      db.prepare(`UPDATE autonomous_config SET last_run = ?, next_run = ?, current_stage = 'idle', updated_at = ? WHERE id = 'default_config'`)
-        .run(publishedAt, nextRun, publishedAt);
+      db.prepare(`UPDATE autonomous_config SET last_run = ?, next_run = ?, current_stage = 'idle', updated_at = ? WHERE user_id = ?`)
+        .run(publishedAt, nextRun, publishedAt, userId);
 
-      enqueueJob('SYNC_INSTAGRAM_INSIGHTS', { mediaId: pubResult.mediaId || null });
+      enqueueJob('SYNC_INSTAGRAM_INSIGHTS', { mediaId: pubResult.mediaId || null, userId });
       if (pubResult.mediaId) {
-        enqueueJob('SYNC_MEDIA_COMMENTS', { mediaId: pubResult.mediaId });
+        enqueueJob('SYNC_MEDIA_COMMENTS', { mediaId: pubResult.mediaId, userId });
         seedInstantFirstComment(pubResult.mediaId, topicInfo.topic, 'carousel', account).catch(() => {});
       }
 
@@ -6976,7 +7165,7 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
 
     for (let cycleAttempt = 1; cycleAttempt <= 4; cycleAttempt++) {
       // Stage 3: Generating template & reel
-      db.prepare(`UPDATE autonomous_config SET current_stage = 'generating_template', updated_at = ? WHERE id = 'default_config'`).run(new Date().toISOString());
+      setStage('generating_template');
       console.log(`[Autonomous 24x7 Engine] Step 3/4: Synthesizing scenes & beat-matched audio (attempt ${cycleAttempt}/4) for "${finalTopicInfo.topic}"...`);
       
       let candidateReel: any = null;
@@ -7001,34 +7190,14 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
       if (!candidateReel) {
         console.warn(`[Autonomous 24x7 Engine] Candidate reel failed quality gate for "${finalTopicInfo.topic}". Retrying with fresh topic candidate...`);
         recentTopics.push(finalTopicInfo.topic);
-        const freshSubject = getCuratedArchivalFallback(recentTopics, activeVertical);
-        finalTopicInfo = {
-          topic: freshSubject.topic,
-          ideaHook: freshSubject.hook,
-          webSources: ['National Archives and Records Administration', 'Smithsonian Institution', 'British Museum Records'],
-          dossier: {
-            subject: freshSubject.topic,
-            pillar: activeVertical.niche,
-            centralPremise: freshSubject.hook,
-            verifiedFacts: freshSubject.facts,
-            uncertaintiesOrLimits: ['Declassified documentation verified against historical archives.'],
-            citations: [{
-              sourceName: 'Archival Historical Index',
-              institutionOrPublisher: 'Official National Archive Records',
-              sourceType: 'archive',
-              claimSupported: freshSubject.topic
-            }],
-            verificationStatus: 'documented_historical',
-            isLiveGrounded: false,
-            notes: 'Curated historical archive fallback'
-          }
-        };
+        const freshCandidate = await researchTopicFromInternet(niche, recentTopics, activeVertical);
+        finalTopicInfo = freshCandidate;
         continue;
       }
 
-      // Stage 4: Deduplication sanity check against BOTH reel titles AND researched log topics
-      const existingReels = db.prepare("SELECT id, title FROM reels WHERE status != 'video_failed' ORDER BY created_at DESC LIMIT 80").all() as any[];
-      const recentLogTopics = db.prepare("SELECT id, topic_researched FROM autonomous_logs WHERE topic_researched IS NOT NULL ORDER BY timestamp DESC LIMIT 50").all() as any[];
+      // Stage 4: Deduplication sanity check against BOTH reel titles AND researched log topics for this user
+      const existingReels = db.prepare("SELECT id, title FROM reels WHERE user_id = ? AND status != 'video_failed' ORDER BY created_at DESC LIMIT 80").all(userId) as any[];
+      const recentLogTopics = db.prepare("SELECT id, topic_researched FROM autonomous_logs WHERE user_id = ? AND topic_researched IS NOT NULL ORDER BY timestamp DESC LIMIT 50").all(userId) as any[];
       const duplicateReel = existingReels.find((r: any) =>
         isTopicDuplicate(r.title, candidateReel.title) || isTopicDuplicate(r.title, finalTopicInfo.topic)
       );
@@ -7041,28 +7210,7 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
         console.warn(`[Autonomous 24x7 Engine] ⚠️ Reel candidate "${candidateReel.title}" duplicates existing ${dupLabel}. Retrying with fresh topic (attempt ${cycleAttempt}/4)...`);
         recentTopics.push(candidateReel.title);
         recentTopics.push(finalTopicInfo.topic);
-        const freshSubject = getCuratedArchivalFallback(recentTopics, activeVertical);
-        finalTopicInfo = {
-          topic: freshSubject.topic,
-          ideaHook: freshSubject.hook,
-          webSources: ['National Archives and Records Administration', 'Smithsonian Institution', 'British Museum Records'],
-          dossier: {
-            subject: freshSubject.topic,
-            pillar: activeVertical.niche,
-            centralPremise: freshSubject.hook,
-            verifiedFacts: freshSubject.facts,
-            uncertaintiesOrLimits: ['Declassified documentation verified against historical archives.'],
-            citations: [{
-              sourceName: 'Archival Historical Index',
-              institutionOrPublisher: 'Official National Archive Records',
-              sourceType: 'archive',
-              claimSupported: freshSubject.topic
-            }],
-            verificationStatus: 'documented_historical',
-            isLiveGrounded: false,
-            notes: 'Curated historical archive fallback'
-          }
-        };
+        finalTopicInfo = await researchTopicFromInternet(niche, recentTopics, activeVertical);
         continue;
       }
 
@@ -7075,19 +7223,20 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
       throw new Error(`[Autonomous 24x7 Engine] Failed to produce a non-duplicate quality Reel after 4 attempts.`);
     }
 
-    db.prepare(`UPDATE autonomous_config SET current_stage = 'rendering_video', updated_at = ? WHERE id = 'default_config'`).run(new Date().toISOString());
-    console.log(`[Autonomous 24x7 Engine] Step 4/8: Rendering Reel from the Asset Library...`);
+    setStage('rendering_video');
+    console.log(`[Autonomous 24x7 Engine] [${userId}] Step 4/8: Rendering Reel from the Asset Library...`);
 
     const reelStatus = 'video_rendering';
     db.prepare(`
       INSERT INTO reels (
-        id, title, niche, duration, audio_json, scenes_json, caption, hashtags_json,
+        id, user_id, title, niche, duration, audio_json, scenes_json, caption, hashtags_json,
         hook_score, retention_estimate, status, video_template_id, video_url, ig_media_id, permalink,
         publish_timestamp, views, likes, comments_count, shares, reach,
         research_dossier_json, audit_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?, ?, ?)
     `).run(
       reel.id,
+      userId,
       reel.title,
       reel.niche,
       reel.duration,
@@ -7109,14 +7258,13 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
       new Date().toISOString()
     );
 
-    const persona = getActivePersona();
     const videoPrompt = [
-      `Create an original 9:16 short-form documentary Reel for ${persona.brand || 'The Untold Archive'} (${persona.handle || '@theuntoldarch'}).`,
+      `Create an original 9:16 short-form Reel for ${persona.brand || 'Creator Studio'} (${persona.handle || '@creator'}).`,
       `Topic: ${topicInfo.topic}`,
       `Hook: ${topicInfo.ideaHook}`,
-      `Visual direction: ${activeVertical?.visualAesthetic || 'Cinematic 35mm documentary photography, archival records, high-contrast dramatic illumination.'}`,
+      `Visual direction: ${activeVertical?.visualAesthetic || 'Cinematic vertical 9:16 visuals, clean framing, high-contrast lighting.'}`,
       `Scenes: ${JSON.stringify(reel.scenes)}`,
-      `Audio mood: ${reel.audio.mood || "mysterious documentary suspense"}.`,
+      `Audio mood: ${reel.audio.mood || "engaging narrative suspense"}.`,
       `Do not include captions, logos, UI, watermarks, or copyrighted music; TEXVIC handles overlays and publishing.`
     ].join("\n");
     const videoJob = createVideoJob({ reelId: reel.id, prompt: videoPrompt });
@@ -7157,27 +7305,28 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
           UPDATE reels
           SET status = CASE WHEN status = 'published' OR ig_media_id IS NOT NULL THEN 'published' ELSE 'video_ready' END,
               video_url = ?, duration = ?, scenes_json = ?, updated_at = ?
-          WHERE id = ?
-        `).run(videoUrl, actualDuration, JSON.stringify(localAssets.scenes), new Date().toISOString(), reel.id);
+          WHERE id = ? AND user_id = ?
+        `).run(videoUrl, actualDuration, JSON.stringify(localAssets.scenes), new Date().toISOString(), reel.id, userId);
 
-        db.prepare(`UPDATE autonomous_config SET current_stage = 'video_ready', updated_at = ? WHERE id = 'default_config'`).run(new Date().toISOString());
+        setStage('video_ready');
         console.log(`[Autonomous 24x7 Engine] Step 5/8: Video rendered and validated (${validation.width}x${validation.height}, ${validation.duration.toFixed(1)}s).`);
       } catch (err: any) {
         const message = err?.message || String(err);
         updateVideoJob(videoJob.id, { status: 'FAILED', error: message });
-        db.prepare(`UPDATE reels SET status = 'video_failed', updated_at = ? WHERE id = ?`).run(new Date().toISOString(), reel.id);
-        db.prepare(`UPDATE autonomous_config SET current_stage = 'video_failed', updated_at = ? WHERE id = 'default_config'`).run(new Date().toISOString());
+        db.prepare(`UPDATE reels SET status = 'video_failed', updated_at = ? WHERE id = ? AND user_id = ?`).run(new Date().toISOString(), reel.id, userId);
+        setStage('video_failed');
         console.warn(`[Autonomous 24x7 Engine] Local render failed; video worker remains available for retry: ${message}`);
       }
     }
 
-    const logId = `log-${Date.now()}`;
+    const logId = `log-${userId}-${Date.now()}`;
     db.prepare(`
       INSERT INTO autonomous_logs (
-        id, timestamp, topic_researched, web_sources_json, idea_hook, reel_id, ig_media_id, status, reach_gained, views_gained, details_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+        id, user_id, timestamp, topic_researched, web_sources_json, idea_hook, reel_id, ig_media_id, status, reach_gained, views_gained, details_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
     `).run(
       logId,
+      userId,
       new Date().toISOString(),
       topicInfo.topic,
       JSON.stringify(topicInfo.webSources),
@@ -7200,11 +7349,12 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
     );
 
     if (!rendered) {
-      db.prepare(`UPDATE autonomous_config SET last_run = ?, next_run = ?, current_stage = 'video_queued', updated_at = ? WHERE id = 'default_config'`)
+      db.prepare(`UPDATE autonomous_config SET last_run = ?, next_run = ?, current_stage = 'video_queued', updated_at = ? WHERE user_id = ?`)
         .run(
           new Date().toISOString(),
           new Date(Date.now() + (configRow?.interval_minutes || 180) * 60000).toISOString(),
-          new Date().toISOString()
+          new Date().toISOString(),
+          userId
         );
       return {
         success: true,
@@ -7226,17 +7376,18 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
     }
 
     // Step 6/8: Validate publish prerequisites.
-    db.prepare(`UPDATE autonomous_config SET current_stage = 'validating_publish', updated_at = ? WHERE id = 'default_config'`).run(new Date().toISOString());
+    setStage('validating_publish');
     console.log(`[Autonomous 24x7 Engine] Step 6/8: Validating Instagram publishing prerequisites...`);
 
-    const account = await ensureInstagramConnected();
+    const account = await ensureInstagramConnected(getActiveAccount(userId));
     if (!account?.is_connected || !account?.account_id || !account?.access_token) {
-      db.prepare(`UPDATE reels SET status = CASE WHEN status = 'published' OR ig_media_id IS NOT NULL THEN 'published' ELSE 'publish_queued' END, updated_at = ? WHERE id = ?`).run(new Date().toISOString(), reel.id);
-      db.prepare(`UPDATE autonomous_config SET last_run = ?, next_run = ?, current_stage = 'waiting_for_instagram', updated_at = ? WHERE id = 'default_config'`)
+      db.prepare(`UPDATE reels SET status = CASE WHEN status = 'published' OR ig_media_id IS NOT NULL THEN 'published' ELSE 'publish_queued' END, updated_at = ? WHERE id = ? AND user_id = ?`).run(new Date().toISOString(), reel.id, userId);
+      db.prepare(`UPDATE autonomous_config SET last_run = ?, next_run = ?, current_stage = 'waiting_for_instagram', updated_at = ? WHERE user_id = ?`)
         .run(
           new Date().toISOString(),
           new Date(Date.now() + (configRow?.interval_minutes || 180) * 60000).toISOString(),
-          new Date().toISOString()
+          new Date().toISOString(),
+          userId
         );
       console.log(`[Autonomous 24x7 Engine] Step 7/8: Instagram is not connected; Reel is queued for automatic publication after connection.`);
       return {
@@ -7248,11 +7399,12 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
     }
 
     // Step 7/8: Publish Reel directly and synchronously to Meta Instagram
-    db.prepare(`UPDATE autonomous_config SET current_stage = 'publishing', updated_at = ? WHERE id = 'default_config'`).run(new Date().toISOString());
-    console.log(`[Autonomous 24x7 Engine] Step 7/8: Publishing Reel directly to Instagram (Account: ${account.account_id})...`);
+    setStage('publishing');
+    console.log(`[Autonomous 24x7 Engine] [${userId}] Step 7/8: Publishing Reel directly to Instagram (Account: ${account.account_id})...`);
 
     const pubResult = await publishReelInternal({
       ...reel,
+      user_id: userId,
       video_url: videoUrl
     }, account);
 
@@ -7260,7 +7412,7 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
     db.prepare(`
       UPDATE autonomous_logs
       SET ig_media_id = ?, status = 'published', details_json = ?
-      WHERE id = ?
+      WHERE id = ? AND user_id = ?
     `).run(
       pubResult.mediaId || null,
       JSON.stringify({
@@ -7275,23 +7427,24 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
           badge: activeVertical.badge
         }
       }),
-      logId
+      logId,
+      userId
     );
 
-    const intervalMinutes = Math.max(15, Number((db.prepare('SELECT interval_minutes FROM autonomous_config WHERE id = ?').get('default_config') as any)?.interval_minutes || 720));
+    const intervalMinutes = Math.max(15, Number(configRow?.interval_minutes || 720));
     const nextRun = getPeakScheduledRunTime(intervalMinutes);
 
-    db.prepare(`UPDATE autonomous_config SET last_run = ?, next_run = ?, current_stage = 'idle', updated_at = ? WHERE id = 'default_config'`)
-      .run(publishedAt, nextRun, publishedAt);
+    db.prepare(`UPDATE autonomous_config SET last_run = ?, next_run = ?, current_stage = 'idle', updated_at = ? WHERE user_id = ?`)
+      .run(publishedAt, nextRun, publishedAt, userId);
 
-    computeStrategyFeedback();
+    computeStrategyFeedback(userId);
 
-    enqueueJob('SYNC_INSTAGRAM_INSIGHTS', { reelId: reel.id, mediaId: pubResult.mediaId || null });
+    enqueueJob('SYNC_INSTAGRAM_INSIGHTS', { reelId: reel.id, mediaId: pubResult.mediaId || null, userId });
     if (pubResult.mediaId) {
-      enqueueJob('SYNC_MEDIA_COMMENTS', { mediaId: pubResult.mediaId });
+      enqueueJob('SYNC_MEDIA_COMMENTS', { mediaId: pubResult.mediaId, userId });
     }
 
-    console.log(`[Autonomous 24x7 Engine] ✅ Reel successfully published to Instagram! Media ID: ${pubResult.mediaId}, permalink: ${pubResult.permalink}`);
+    console.log(`[Autonomous 24x7 Engine] [${userId}] ✅ Reel successfully published to Instagram! Media ID: ${pubResult.mediaId}, permalink: ${pubResult.permalink}`);
     runStorageSweep().catch(e => console.warn('[Storage Retention] Post-publish storage sweep warning:', e));
 
     const result = {
@@ -7320,7 +7473,7 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
     const message = err?.message || String(err);
     lastCycleError = message;
     lastCycleOutput = { success: false, error: message };
-    console.error("[Autonomous 24x7 Engine] Cycle execution error:", message);
+    console.error(`[Autonomous 24x7 Engine] [${userId}] Cycle execution error:`, message);
 
     const isRateLimit = /request limit reached|rate limit|too many requests|OAuthException.*code.*4/i.test(message);
     const isNetworkError = !isRateLimit && /fetch failed|etimedout|enotfound|econnrefused|network error|offline|eai_again/i.test(message);
@@ -7332,8 +7485,8 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
     const retryAt = new Date(Date.now() + retryMinutes * 60000).toISOString();
     const stage = isRateLimit ? 'rate_limited' : isNetworkError ? 'network_offline' : 'idle';
 
-    db.prepare(`UPDATE autonomous_config SET last_run = ?, next_run = ?, current_stage = ?, updated_at = ? WHERE id = 'default_config'`)
-      .run(new Date().toISOString(), retryAt, stage, new Date().toISOString());
+    db.prepare(`UPDATE autonomous_config SET last_run = ?, next_run = ?, current_stage = ?, updated_at = ? WHERE user_id = ?`)
+      .run(new Date().toISOString(), retryAt, stage, new Date().toISOString(), userId);
 
     if (isRateLimit) {
       console.warn(`[Autonomous 24x7 Engine] ⏳ Meta API rate limit active (${message}). Backing off for ${retryMinutes}m to protect account quota.`);
@@ -7343,8 +7496,9 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
 
     return { success: false, error: message };
   } finally {
-    isCycleRunning = false;
+    runningCycleUsers.delete(userId);
   }
+  });
 }
 
 /**
@@ -7393,65 +7547,71 @@ let lastStorageSweepMs = 0;
  */
 async function bootstrapTopicsFromInstagram(): Promise<void> {
   try {
-    const account = db.prepare('SELECT * FROM account_connections WHERE platform = ? AND is_connected = 1 LIMIT 1').get('instagram') as any;
-    const igAccountId = account?.account_id || account?.platform_user_id;
-    if (!account?.access_token || !igAccountId) return;
+    const accounts = db.prepare('SELECT * FROM account_connections WHERE platform = ? AND is_connected = 1').all('instagram') as any[];
+    for (const account of accounts) {
+      const accountUserId = account.user_id || DEFAULT_OWNER_USER_ID;
+      const igAccountId = account?.account_id || account?.platform_user_id;
+      if (!account?.access_token || !igAccountId) continue;
 
-    const token = decryptSecret(account.access_token);
-    if (!token) return;
-    const igVersion = process.env.INSTAGRAM_GRAPH_API_VERSION || 'v26.0';
-    const graphHost = token.startsWith('EA') ? 'https://graph.facebook.com' : 'https://graph.instagram.com';
-    const url = `${graphHost}/${igVersion}/${igAccountId}/media?fields=id,caption,timestamp&limit=100&access_token=${encodeURIComponent(token)}`;
+      try {
+        const token = decryptSecret(account.access_token);
+        if (!token) continue;
+        const igVersion = process.env.INSTAGRAM_GRAPH_API_VERSION || 'v26.0';
+        const graphHost = token.startsWith('EA') ? 'https://graph.facebook.com' : 'https://graph.instagram.com';
+        const url = `${graphHost}/${igVersion}/${igAccountId}/media?fields=id,caption,timestamp&limit=100&access_token=${encodeURIComponent(token)}`;
 
-    const response = await fetch(url, { signal: AbortSignal.timeout(12000) });
-    if (!response.ok) {
-      console.warn(`[Autonomous Daemon] Instagram topic bootstrap returned HTTP ${response.status}.`);
-      return;
-    }
+        const response = await fetch(url, { signal: AbortSignal.timeout(12000) });
+        if (!response.ok) {
+          console.warn(`[Autonomous Daemon] Instagram topic bootstrap for ${accountUserId} returned HTTP ${response.status}.`);
+          continue;
+        }
 
-    const data = await response.json() as any;
-    const mediaItems: any[] = Array.isArray(data?.data) ? data.data : [];
+        const data = await response.json() as any;
+        const mediaItems: any[] = Array.isArray(data?.data) ? data.data : [];
 
-    let seeded = 0;
-    for (const item of mediaItems) {
-      if (!item.caption) continue;
-      // Extract clean first line / case title as topic (strip prefixes & hashtags)
-      const rawFirstLine = String(item.caption).split('\n')[0]
-        .replace(/#\w+/g, '')
-        .replace(/^(?:the documented story behind|documented archival anomaly|declassified dossier|archival anomaly|investigation file|case file(?:\s*#?\d+)?)\s*[:\-—]*\s*/i, '')
-        .trim();
-      if (rawFirstLine.length < 10) continue;
+        let seeded = 0;
+        for (const item of mediaItems) {
+          if (!item.caption) continue;
+          const rawFirstLine = String(item.caption).split('\n')[0]
+            .replace(/#\w+/g, '')
+            .replace(/^(?:the documented story behind|documented archival anomaly|declassified dossier|archival anomaly|investigation file|case file(?:\s*#?\d+)?)\s*[:\-—]*\s*/i, '')
+            .trim();
+          if (rawFirstLine.length < 10) continue;
 
-      const beforeDash = rawFirstLine.split(/\s*[—–]\s*/)[0].trim();
-      const topicTitle = (beforeDash.length >= 10 && beforeDash.length <= 120)
-        ? beforeDash
-        : rawFirstLine.slice(0, 120).trim();
+          const beforeDash = rawFirstLine.split(/\s*[—–]\s*/)[0].trim();
+          const topicTitle = (beforeDash.length >= 10 && beforeDash.length <= 120)
+            ? beforeDash
+            : rawFirstLine.slice(0, 120).trim();
 
-      // Only insert if not already tracked by IG media ID or topic title
-      const existing = db.prepare(
-        'SELECT id FROM autonomous_logs WHERE ig_media_id = ? OR topic_researched = ? LIMIT 1'
-      ).get(item.id || '', topicTitle);
-      if (!existing) {
-        try {
-          const bootId = `boot-ig-${item.id || seeded}-${Date.now()}`;
-          db.prepare(`
-            INSERT INTO autonomous_logs (id, timestamp, topic_researched, idea_hook, ig_media_id, status, details_json)
-            VALUES (?, ?, ?, ?, ?, 'published', ?)
-          `).run(
-            bootId,
-            item.timestamp || new Date().toISOString(),
-            topicTitle,
-            rawFirstLine.slice(0, 240),
-            item.id || null,
-            JSON.stringify({ bootstrapped_from_ig: true, ig_media_id: item.id })
-          );
-          seeded++;
-        } catch { /* ignore duplicate key */ }
+          const existing = db.prepare(
+            'SELECT id FROM autonomous_logs WHERE user_id = ? AND (ig_media_id = ? OR topic_researched = ?) LIMIT 1'
+          ).get(accountUserId, item.id || '', topicTitle);
+          if (!existing) {
+            try {
+              const bootId = `boot-ig-${accountUserId}-${item.id || seeded}-${Date.now()}`;
+              db.prepare(`
+                INSERT INTO autonomous_logs (id, user_id, timestamp, topic_researched, idea_hook, ig_media_id, status, details_json)
+                VALUES (?, ?, ?, ?, ?, ?, 'published', ?)
+              `).run(
+                bootId,
+                accountUserId,
+                item.timestamp || new Date().toISOString(),
+                topicTitle,
+                rawFirstLine.slice(0, 240),
+                item.id || null,
+                JSON.stringify({ bootstrapped_from_ig: true, ig_media_id: item.id })
+              );
+              seeded++;
+            } catch { /* ignore duplicate key */ }
+          }
+        }
+
+        if (seeded > 0) {
+          console.log(`[Autonomous Daemon] 📚 Bootstrapped ${seeded} historical topics for ${accountUserId} from Instagram media captions.`);
+        }
+      } catch (accErr: any) {
+        console.warn(`[Autonomous Daemon] Topic bootstrap skipped for ${accountUserId}:`, accErr?.message?.slice(0, 80));
       }
-    }
-
-    if (seeded > 0) {
-      console.log(`[Autonomous Daemon] 📚 Bootstrapped ${seeded} historical topics from Instagram media captions for deduplication.`);
     }
   } catch (err: any) {
     console.warn('[Autonomous Daemon] Instagram topic bootstrap skipped:', err?.message?.slice(0, 80));
@@ -7474,15 +7634,15 @@ function initAutonomousDaemon() {
       console.log(`[Autonomous 24x7 Daemon] Startup self-healed ${fixedPosts.changes} post(s) that were already posted to Instagram.`);
     }
 
-    // Self-heal target_niche to match @theuntoldarch documentary profile if it is set to legacy tech default
-    const currentCfg = db.prepare('SELECT target_niche FROM autonomous_config WHERE id = ?').get('default_config') as any;
-    if (!currentCfg || currentCfg.target_niche === 'Must-Know AI Tools & Daily Productivity' || currentCfg.target_niche === 'AI Tech & Breakthroughs') {
-      db.prepare(`UPDATE autonomous_config SET target_niche = ?, updated_at = ? WHERE id = 'default_config'`)
-        .run(THEME_PAGE_PROFILE.niche, new Date().toISOString());
-      console.log(`[Autonomous 24x7 Daemon] Startup self-healed target_niche to "${THEME_PAGE_PROFILE.niche}".`);
+    // Self-heal owner target_niche to match @theuntoldarch documentary profile if it is set to legacy tech default
+    const ownerCfg = db.prepare('SELECT target_niche FROM autonomous_config WHERE user_id = ?').get(DEFAULT_OWNER_USER_ID) as any;
+    if (!ownerCfg || ownerCfg.target_niche === 'Must-Know AI Tools & Daily Productivity' || ownerCfg.target_niche === 'AI Tech & Breakthroughs') {
+      db.prepare(`UPDATE autonomous_config SET target_niche = ?, updated_at = ? WHERE user_id = ?`)
+        .run(THEME_PAGE_PROFILE.niche, new Date().toISOString(), DEFAULT_OWNER_USER_ID);
+      console.log(`[Autonomous 24x7 Daemon] Startup self-healed owner target_niche to "${THEME_PAGE_PROFILE.niche}".`);
     }
 
-    // Reset any zombie in-progress stages from previous crash or process restart to 'idle'
+    // Reset any zombie in-progress stages from previous crash or process restart to 'idle' across all workspaces
     const activeStages = [
       'starting_cycle', 'researching_web', 'ideating_hook',
       'generating_template', 'generating_carousel', 'rendering_video',
@@ -7491,10 +7651,10 @@ function initAutonomousDaemon() {
     const healedStage = db.prepare(`
       UPDATE autonomous_config 
       SET current_stage = 'idle', updated_at = ? 
-      WHERE id = 'default_config' AND current_stage IN (${activeStages.map(() => '?').join(', ')})
+      WHERE current_stage IN (${activeStages.map(() => '?').join(', ')})
     `).run(new Date().toISOString(), ...activeStages);
     if (healedStage.changes > 0) {
-      console.log(`[Autonomous 24x7 Daemon] 🔄 Startup self-healed stuck autonomous stage to 'idle'.`);
+      console.log(`[Autonomous 24x7 Daemon] 🔄 Startup self-healed stuck autonomous stage(s) to 'idle'.`);
     }
 
     // Reset interrupted in-flight video rendering or publishing reels
@@ -7507,13 +7667,15 @@ function initAutonomousDaemon() {
       console.log(`[Autonomous 24x7 Daemon] 🔄 Startup self-healed ${healedReels.changes} interrupted rendering reel(s).`);
     }
 
-    // Reset overdue next_run if server was offline past scheduled slot (never hijack valid future peak slots on restart)
-    const cfg = db.prepare('SELECT enabled, next_run FROM autonomous_config WHERE id = ?').get('default_config') as any;
-    const isOverdue = Boolean(cfg?.enabled && (!cfg.next_run || new Date(cfg.next_run).getTime() < Date.now() - 5 * 60 * 1000));
-    if (cfg?.enabled && isOverdue) {
-      db.prepare(`UPDATE autonomous_config SET next_run = ?, current_stage = 'idle', updated_at = ? WHERE id = 'default_config'`)
-        .run(new Date(Date.now() + 10000).toISOString(), new Date().toISOString());
-      console.log(`[Autonomous 24x7 Daemon] ⏰ Overdue slot detected on startup — scheduling next run in 10s.`);
+    // Reset overdue next_run across enabled user configs if server was offline past scheduled slot
+    const enabledConfigs = db.prepare('SELECT id, user_id, enabled, next_run FROM autonomous_config WHERE enabled = 1').all() as any[];
+    for (const cfg of enabledConfigs) {
+      const isOverdue = !cfg.next_run || new Date(cfg.next_run).getTime() < Date.now() - 5 * 60 * 1000;
+      if (isOverdue) {
+        db.prepare(`UPDATE autonomous_config SET next_run = ?, current_stage = 'idle', updated_at = ? WHERE id = ?`)
+          .run(new Date(Date.now() + 10000).toISOString(), new Date().toISOString(), cfg.id);
+        console.log(`[Autonomous 24x7 Daemon] ⏰ Overdue slot detected on startup for ${cfg.user_id} — scheduling next run in 10s.`);
+      }
     }
   } catch (healErr) {
     console.warn('[Autonomous 24x7 Daemon] Startup self-healing check warning:', healErr);
@@ -7523,15 +7685,15 @@ function initAutonomousDaemon() {
   runStorageSweep().catch(e => console.warn('[Storage Retention] Initial storage sweep failed:', e));
 
   // Bootstrap topic deduplication from live Instagram media captions.
-  // This ensures VPS DB resets never lose history — seeds autonomous_logs from real IG data.
   bootstrapTopicsFromInstagram().catch(e => console.warn('[Autonomous Daemon] Instagram topic bootstrap warning:', e));
 
-  const configRow = db.prepare('SELECT * FROM autonomous_config WHERE id = ?').get('default_config') as any;
-  const reelCount = Number((db.prepare('SELECT COUNT(*) as count FROM reels').get() as any)?.count || 0);
-  if (configRow?.enabled && reelCount === 0) {
-    db.prepare(`UPDATE autonomous_config SET next_run = ?, current_stage = 'bootstrapping', updated_at = ? WHERE id = 'default_config'`)
-      .run(new Date().toISOString(), new Date().toISOString());
-    console.log("[Autonomous 24x7 Daemon] No reels found. Scheduling the first content cycle immediately.");
+  // Schedule immediate first cycle if owner enabled with 0 reels
+  const ownerConfigRow = db.prepare('SELECT * FROM autonomous_config WHERE user_id = ?').get(DEFAULT_OWNER_USER_ID) as any;
+  const ownerReelCount = Number((db.prepare('SELECT COUNT(*) as count FROM reels WHERE user_id = ?').get(DEFAULT_OWNER_USER_ID) as any)?.count || 0);
+  if (ownerConfigRow?.enabled && ownerReelCount === 0) {
+    db.prepare(`UPDATE autonomous_config SET next_run = ?, current_stage = 'bootstrapping', updated_at = ? WHERE user_id = ?`)
+      .run(new Date().toISOString(), new Date().toISOString(), DEFAULT_OWNER_USER_ID);
+    console.log("[Autonomous 24x7 Daemon] No owner reels found. Scheduling first content cycle immediately.");
   }
 
   // Dedicated background storage retention timer (runs every 30 minutes 24x7 to ensure VPS storage never fills up)
@@ -7539,7 +7701,7 @@ function initAutonomousDaemon() {
     runStorageSweep().catch(e => console.warn('[Storage Retention] Standalone periodic storage sweep failed:', e));
   }, 30 * 60 * 1000);
 
-  console.log("[Autonomous 24x7 Daemon] Initialized SQLite background worker (checking every 30s)...");
+  console.log("[Autonomous 24x7 Daemon] Initialized multi-tenant SQLite background worker (checking every 30s)...");
   autonomousDaemonTimer = setInterval(async () => {
     try {
       // Periodically prune published reels older than 24h (every 15 minutes) to protect VPS disk storage
@@ -7548,120 +7710,110 @@ function initAutonomousDaemon() {
         runStorageSweep().catch(e => console.warn('[Storage Retention] Periodic storage sweep failed:', e));
       }
 
-      const configRow = db.prepare('SELECT * FROM autonomous_config WHERE id = ?').get('default_config') as any;
-      if (!configRow || !configRow.enabled) {
+      const enabledConfigs = db.prepare('SELECT * FROM autonomous_config WHERE enabled = 1').all() as any[];
+      if (enabledConfigs.length === 0) {
         return;
       }
 
-      // Check internet connectivity
+      // Check internet connectivity once per tick
       const online = await checkInternetConnectivity();
       if (!online) {
-        if (configRow.current_stage !== 'network_offline') {
-          db.prepare(`UPDATE autonomous_config SET current_stage = 'network_offline', updated_at = ? WHERE id = 'default_config'`).run(new Date().toISOString());
-          console.warn("[Autonomous 24x7 Daemon] ⚠️ Internet disconnected. Pausing autonomous creation until connectivity returns...");
-        }
+        db.prepare(`UPDATE autonomous_config SET current_stage = 'network_offline', updated_at = ? WHERE enabled = 1 AND current_stage != 'network_offline'`)
+          .run(new Date().toISOString());
         return;
       }
 
-      // Online! If previously offline, recover immediately so posts don't stop
-      if (configRow.current_stage === 'network_offline') {
-        console.log("[Autonomous 24x7 Daemon] 🌐 Internet connectivity restored! Recovering missed publication immediately...");
-        db.prepare(`UPDATE autonomous_config SET current_stage = 'idle', next_run = ?, updated_at = ? WHERE id = 'default_config'`)
-          .run(new Date().toISOString(), new Date().toISOString());
-      }
-
-      // Check for any stalled unpublished reel (from prior failure or disconnect)
-      // Requirements:
-      // - Must exclude reels already published or currently publishing (activePublishingReels set or status == 'publishing' or ig_media_id IS NOT NULL)
-      // - Must only pick 'scheduled' reels if their scheduled_time has actually arrived (datetime(scheduled_time) <= datetime(?))
-      // - Must only pick 'publish_queued' reels (never pick draft or manually prepared video_ready reels)
-      // - Must verify Instagram connection exists before attempting to publish to avoid endless retry loops
-      const igPrimary = await ensureInstagramConnected();
-      const isIgReady = Boolean(igPrimary?.is_connected && igPrimary?.access_token && igPrimary?.account_id);
-
-      if (isIgReady && !isCycleRunning) {
-        const nowIso = new Date().toISOString();
-        const stalledReel = getNextQueuedReel();
-
-        if (stalledReel && !activePublishingReels.has(stalledReel.id)) {
-          console.log(`[Autonomous 24x7 Daemon] Found pending reel "${stalledReel.title}" (${stalledReel.id}). Publishing to ensure scheduled/queued posts are delivered...`);
-          try {
-            await publishReelInternal(stalledReel, igPrimary);
-          } catch (pubErr: any) {
-            console.warn(`[Autonomous 24x7 Daemon] Retrying stalled reel failed, marking as failed:`, pubErr?.message || pubErr);
-            db.prepare(`UPDATE reels SET status = 'failed', updated_at = ? WHERE id = ?`)
-              .run(new Date().toISOString(), stalledReel.id);
+      for (const configRow of enabledConfigs) {
+        const cfgUserId = configRow.user_id || DEFAULT_OWNER_USER_ID;
+        await runWithUserContext(cfgUserId, async () => {
+          // Recover immediately if previously offline
+          if (configRow.current_stage === 'network_offline') {
+            console.log(`[Autonomous 24x7 Daemon] [${cfgUserId}] 🌐 Connectivity restored! Recovering missed publication...`);
+            db.prepare(`UPDATE autonomous_config SET current_stage = 'idle', next_run = ?, updated_at = ? WHERE id = ?`)
+              .run(new Date().toISOString(), new Date().toISOString(), configRow.id);
           }
-          return;
-        }
 
-        // Check for any stalled unpublished carousel post (only if format allows carousels)
-        const activeFormatPref = String(configRow?.format_preference || 'reels_only').toLowerCase();
-        if (activeFormatPref !== 'reels_only') {
-          const stalledPost = db.prepare(`
-            SELECT * FROM posts 
-            WHERE status != 'published' 
-              AND status != 'publishing'
-              AND status != 'draft'
-              AND ig_media_id IS NULL
-              AND (
-                status = 'publish_queued'
-                OR (status = 'scheduled' AND scheduled_time IS NOT NULL AND datetime(scheduled_time) <= datetime(?))
-              )
-            ORDER BY created_at ASC LIMIT 1
-          `).get(nowIso) as any;
+          const igPrimary = await ensureInstagramConnected(getActiveAccount(cfgUserId));
+          const isIgReady = Boolean(igPrimary?.is_connected && igPrimary?.access_token && igPrimary?.account_id);
 
-          if (stalledPost && !activePublishingPosts.has(stalledPost.id)) {
-            console.log(`[Autonomous 24x7 Daemon] Found pending carousel post "${stalledPost.title}" (${stalledPost.id}). Publishing...`);
-            try {
-              await publishCarouselInternal(stalledPost, igPrimary);
-            } catch (pubErr: any) {
-              console.warn(`[Autonomous 24x7 Daemon] Retrying stalled post failed, marking as failed:`, pubErr?.message || pubErr);
-              db.prepare(`UPDATE posts SET status = 'failed', updated_at = ? WHERE id = ?`)
-                .run(new Date().toISOString(), stalledPost.id);
+          if (isIgReady && !runningCycleUsers.has(cfgUserId)) {
+            const nowIso = new Date().toISOString();
+            const stalledReel = getNextQueuedReel(cfgUserId);
+
+            if (stalledReel && !activePublishingReels.has(stalledReel.id)) {
+              console.log(`[Autonomous 24x7 Daemon] [${cfgUserId}] Found pending reel "${stalledReel.title}" (${stalledReel.id}). Publishing...`);
+              try {
+                await publishReelInternal(stalledReel, igPrimary);
+              } catch (pubErr: any) {
+                console.warn(`[Autonomous 24x7 Daemon] [${cfgUserId}] Retrying stalled reel failed:`, pubErr?.message || pubErr);
+                db.prepare(`UPDATE reels SET status = 'failed', updated_at = ? WHERE id = ? AND user_id = ?`)
+                  .run(new Date().toISOString(), stalledReel.id, cfgUserId);
+              }
+              return;
             }
-            return;
+
+            const activeFormatPref = String(configRow?.format_preference || 'reels_only').toLowerCase();
+            if (activeFormatPref !== 'reels_only') {
+              const stalledPost = db.prepare(`
+                SELECT * FROM posts 
+                WHERE user_id = ?
+                  AND status != 'published' 
+                  AND status != 'publishing'
+                  AND status != 'draft'
+                  AND ig_media_id IS NULL
+                  AND (
+                    status = 'publish_queued'
+                    OR (status = 'scheduled' AND scheduled_time IS NOT NULL AND datetime(scheduled_time) <= datetime(?))
+                  )
+                ORDER BY created_at ASC LIMIT 1
+              `).get(cfgUserId, nowIso) as any;
+
+              if (stalledPost && !activePublishingPosts.has(stalledPost.id)) {
+                console.log(`[Autonomous 24x7 Daemon] [${cfgUserId}] Found pending carousel "${stalledPost.title}" (${stalledPost.id}). Publishing...`);
+                try {
+                  await publishCarouselInternal(stalledPost, igPrimary);
+                } catch (pubErr: any) {
+                  console.warn(`[Autonomous 24x7 Daemon] [${cfgUserId}] Retrying stalled post failed:`, pubErr?.message || pubErr);
+                  db.prepare(`UPDATE posts SET status = 'failed', updated_at = ? WHERE id = ? AND user_id = ?`)
+                    .run(new Date().toISOString(), stalledPost.id, cfgUserId);
+                }
+                return;
+              }
+            }
           }
-        }
-      }
 
-      const now = Date.now();
-      const nextRunTime = configRow.next_run ? new Date(configRow.next_run).getTime() : 0;
-      const staleLockTime = new Date(now - 5 * 60 * 1000).toISOString();
-      const activeStages = [
-        'starting_cycle',
-        'researching_web',
-        'ideating_hook',
-        'generating_template',
-        'generating_carousel',
-        'rendering_video',
-        'rendering_carousel_slides',
-        'video_ready',
-        'validating_publish',
-        'publishing'
-      ];
+          const now = Date.now();
+          const nextRunTime = configRow.next_run ? new Date(configRow.next_run).getTime() : 0;
+          const staleLockTime = new Date(now - 5 * 60 * 1000).toISOString();
+          const activeStages = [
+            'starting_cycle', 'researching_web', 'ideating_hook',
+            'generating_template', 'generating_carousel', 'rendering_video',
+            'rendering_carousel_slides', 'video_ready', 'validating_publish', 'publishing'
+          ];
 
-      if (now >= nextRunTime && !isCycleRunning) {
-        const lockResult = db.prepare(`
-          UPDATE autonomous_config
-          SET current_stage = 'starting_cycle', updated_at = ?
-          WHERE id = 'default_config'
-            AND enabled = 1
-            AND next_run IS NOT NULL
-            AND next_run <= ?
-            AND (
-              current_stage IS NULL
-              OR current_stage NOT IN (${activeStages.map(() => '?').join(', ')})
-              OR updated_at < ?
-            )
-        `).run(new Date(now).toISOString(), new Date(now).toISOString(), ...activeStages, staleLockTime);
+          if (now >= nextRunTime && !runningCycleUsers.has(cfgUserId)) {
+            const lockResult = db.prepare(`
+              UPDATE autonomous_config
+              SET current_stage = 'starting_cycle', updated_at = ?
+              WHERE id = ?
+                AND enabled = 1
+                AND next_run IS NOT NULL
+                AND next_run <= ?
+                AND (
+                  current_stage IS NULL
+                  OR current_stage NOT IN (${activeStages.map(() => '?').join(', ')})
+                  OR updated_at < ?
+                )
+            `).run(new Date(now).toISOString(), configRow.id, new Date(now).toISOString(), ...activeStages, staleLockTime);
 
-        if (Number(lockResult.changes || 0) !== 1) {
-          return;
-        }
+            if (Number(lockResult.changes || 0) !== 1) {
+              return;
+            }
 
-        console.log("[Autonomous 24x7 Daemon] Scheduled time arrived! Starting automatic content creation cycle...");
-        await runAutonomous24x7Cycle();
+            console.log(`[Autonomous 24x7 Daemon] [${cfgUserId}] Scheduled time arrived! Starting automatic content creation cycle...`);
+            await runAutonomous24x7Cycle(cfgUserId);
+          }
+        });
       }
     } catch (err) {
       console.warn("[Autonomous 24x7 Daemon] Tick error:", err);
@@ -7671,54 +7823,59 @@ function initAutonomousDaemon() {
 
 // 24x7 Autonomous Engine Endpoints
 app.get("/api/autonomous/status", (req, res) => {
-  const state = getDatabaseState();
+  const userId = getCurrentUserId();
+  const state = getDatabaseState(userId);
   res.json({
     success: true,
     config: state.autonomous24x7,
     strategyFeedback: state.strategyFeedback,
-    isCycleRunning
+    isCycleRunning: runningCycleUsers.has(userId)
   });
 });
 
 app.post("/api/autonomous/toggle", (req, res) => {
+  const userId = getCurrentUserId();
   const { enabled } = req.body;
-  const configRow = db.prepare('SELECT * FROM autonomous_config WHERE id = ?').get('default_config') as any;
+  const configRow = getAutonomousConfigForUser(userId) as any;
   const intervalMins = configRow?.interval_minutes || 180;
-  const nextRun = enabled ? new Date(Date.now() + intervalMins * 60000).toISOString() : null;
+  const nextRun = enabled ? new Date(Date.now() + Math.min(intervalMins, 5) * 60000).toISOString() : null;
 
   db.prepare(`
     UPDATE autonomous_config 
     SET enabled = ?, next_run = ?, updated_at = ? 
-    WHERE id = 'default_config'
-  `).run(enabled ? 1 : 0, nextRun, new Date().toISOString());
+    WHERE user_id = ?
+  `).run(enabled ? 1 : 0, nextRun, new Date().toISOString(), userId);
 
-  const state = getDatabaseState();
+  const state = getDatabaseState(userId);
   res.json({ success: true, config: state.autonomous24x7 });
 });
 
 app.post("/api/autonomous/config", (req, res) => {
+  const userId = getCurrentUserId();
   const { intervalMinutes, targetNiche, formatPreference } = req.body;
+  getAutonomousConfigForUser(userId);
 
   if (typeof intervalMinutes === "number" && intervalMinutes > 0) {
     const nextRun = getPeakScheduledRunTime(intervalMinutes);
-    db.prepare(`UPDATE autonomous_config SET interval_minutes = ?, next_run = ?, updated_at = ? WHERE id = 'default_config'`).run(intervalMinutes, nextRun, new Date().toISOString());
+    db.prepare(`UPDATE autonomous_config SET interval_minutes = ?, next_run = ?, updated_at = ? WHERE user_id = ?`).run(intervalMinutes, nextRun, new Date().toISOString(), userId);
   }
 
   if (targetNiche) {
-    db.prepare(`UPDATE autonomous_config SET target_niche = ?, updated_at = ? WHERE id = 'default_config'`).run(targetNiche, new Date().toISOString());
+    db.prepare(`UPDATE autonomous_config SET target_niche = ?, updated_at = ? WHERE user_id = ?`).run(targetNiche, new Date().toISOString(), userId);
   }
 
   if (formatPreference) {
-    db.prepare(`UPDATE autonomous_config SET format_preference = ?, updated_at = ? WHERE id = 'default_config'`).run(formatPreference, new Date().toISOString());
+    db.prepare(`UPDATE autonomous_config SET format_preference = ?, updated_at = ? WHERE user_id = ?`).run(formatPreference, new Date().toISOString(), userId);
   }
 
-  const state = getDatabaseState();
+  const state = getDatabaseState(userId);
   res.json({ success: true, config: state.autonomous24x7 });
 });
 
 app.post("/api/autonomous/trigger-cycle", rateLimiter(5, 60_000), async (req, res) => {
-  const result = await runAutonomous24x7Cycle();
-  const state = getDatabaseState();
+  const userId = getCurrentUserId();
+  const result = await runAutonomous24x7Cycle(userId);
+  const state = getDatabaseState(userId);
   res.json({
     ...result,
     analytics: state.analytics,

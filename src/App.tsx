@@ -20,6 +20,7 @@ import { AutonomousEngine24x7 } from './components/AutonomousEngine24x7';
 import { ReelPlayer } from './components/ReelPlayer';
 import { AgentSwarmControl } from './components/AgentSwarmControl';
 import { ThemeToggle } from './components/ThemeToggle';
+import { AuthScreen, AuthUser } from './components/AuthScreen';
 
 const DEFAULT_STRATEGY_INSIGHTS: StrategyInsight[] = [
   {
@@ -55,6 +56,10 @@ const DEFAULT_STRATEGY_INSIGHTS: StrategyInsight[] = [
 ];
 
 export default function App() {
+  const [authChecked, setAuthChecked] = useState<boolean>(false);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [workspaceSeedKey, setWorkspaceSeedKey] = useState<number>(0);
+  const [onboardingDismissed, setOnboardingDismissed] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<'analytics' | 'reels' | 'posts' | 'comments' | 'schedule' | 'gallery' | 'assets' | 'autonomous' | 'swarm'>('autonomous');
   const [autonomousMode, setAutonomousMode] = useState<boolean>(true);
   const [analytics, setAnalytics] = useState<AccountAnalytics>(DEFAULT_ACCOUNT_ANALYTICS);
@@ -133,11 +138,39 @@ export default function App() {
     setTimeout(() => setToastMessage(null), 3200);
   };
 
-  // Fetch live state from backend API on mount
+  // Check authentication session on boot
   useEffect(() => {
+    let active = true;
+    async function checkSession() {
+      try {
+        const res = await fetch('/api/auth/me');
+        const data = await res.json().catch(() => ({}));
+        if (!active) return;
+        if (res.ok && data.authenticated && data.user) {
+          setCurrentUser(data.user);
+        } else {
+          setCurrentUser(null);
+        }
+      } catch {
+        if (active) setCurrentUser(null);
+      } finally {
+        if (active) setAuthChecked(true);
+      }
+    }
+    checkSession();
+    return () => { active = false; };
+  }, []);
+
+  // Fetch live state from backend API once authenticated
+  useEffect(() => {
+    if (!currentUser) return;
     async function loadLiveWorkspace() {
       try {
         const accRes = await fetch('/api/accounts');
+        if (accRes.status === 401) {
+          setCurrentUser(null);
+          return;
+        }
         if (accRes.ok) {
           const accData = await accRes.json();
           if (accData.success && Array.isArray(accData.accounts)) {
@@ -150,7 +183,7 @@ export default function App() {
         if (statusRes.ok) {
           const status = await statusRes.json();
           setInstagramConnected(Boolean(status.success && status.isConnected));
-          if (status.success && status.account && status.isConnected) {
+          if (status.success && status.account) {
             setAnalytics(prev => ({ ...prev, profile: status.account }));
           }
         }
@@ -186,7 +219,7 @@ export default function App() {
       }
     }
     loadLiveWorkspace();
-  }, [instagramConnected]);
+  }, [currentUser, instagramConnected, workspaceSeedKey]);
 
   const handleSwitchAccount = async (targetId: string) => {
     try {
@@ -254,10 +287,15 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (!currentUser) return;
     // Poll autonomous status every 15s to keep countdown and telemetry in sync
     const pollInterval = setInterval(async () => {
       try {
         const statusRes = await fetch('/api/account/status');
+        if (statusRes.status === 401) {
+          setCurrentUser(null);
+          return;
+        }
         if (statusRes.ok) {
           const status = await statusRes.json();
           setInstagramConnected(Boolean(status.success && status.isConnected));
@@ -283,7 +321,7 @@ export default function App() {
     }, 15000);
 
     return () => clearInterval(pollInterval);
-  }, []);
+  }, [currentUser]);
 
   const handleToggleAutonomous = async (enabled: boolean) => {
     setAutonomousConfig(prev => ({ ...prev, enabled }));
@@ -587,7 +625,7 @@ export default function App() {
   const handleOAuthConnected = async (profile: AccountAnalytics['profile']) => {
     setAnalytics(prev => ({ ...prev, profile }));
     setInstagramConnected(true);
-    showToast(`Connected ${profile.handle} to The Untold Archive.`);
+    showToast(`Connected ${profile.handle} to your workspace.`);
   };
 
   const handleRefreshInstagramStatus = useCallback(async () => {
@@ -613,10 +651,42 @@ export default function App() {
 
   const handleLogout = useCallback(async () => {
     try {
-      await fetch('/api/auth/owner/logout', { method: 'POST' });
+      await fetch('/api/auth/logout', { method: 'POST' });
     } finally {
-      window.location.href = '/owner-login';
+      setCurrentUser(null);
+      setReels([]);
+      setPosts([]);
+      setComments([]);
+      setAccounts([]);
+      setInstagramConnected(false);
+      setFacebookConnected(false);
+      setAnalytics(DEFAULT_ACCOUNT_ANALYTICS);
+      setOnboardingDismissed(false);
     }
+  }, []);
+
+  const handleAuthenticated = useCallback(async (user: AuthUser, initialNiche?: string) => {
+    setCurrentUser(user);
+    setAuthChecked(true);
+    if (initialNiche) {
+      try {
+        await fetch('/api/autonomous/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ targetNiche: initialNiche })
+        });
+        const accRes = await fetch('/api/accounts');
+        const accData = await accRes.json().catch(() => ({}));
+        if (accData?.activeAccountId) {
+          await fetch(`/api/accounts/${accData.activeAccountId}/learn-persona`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ customDescription: `${user.name} creator workspace in ${initialNiche}` })
+          });
+        }
+      } catch {}
+    }
+    setWorkspaceSeedKey(prev => prev + 1);
   }, []);
 
   const handleResetToZero = async () => {
@@ -638,7 +708,7 @@ export default function App() {
       console.warn('Could not call /api/reset:', err);
       setAnalytics(DEFAULT_ACCOUNT_ANALYTICS);
     }
-    showToast('Reset account to The Untold Archive baseline (0 metrics)');
+    showToast('Reset workspace metrics to baseline (0)');
   };
 
   const handleExecuteInsight = (insight: StrategyInsight) => {
@@ -690,6 +760,21 @@ export default function App() {
   const scheduledReels = reels.filter(r => r.status === 'scheduled');
   const scheduledPosts = posts.filter(p => p.status === 'scheduled');
 
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen bg-[#070a11] text-slate-300 flex items-center justify-center">
+        <div className="flex items-center gap-3 text-sm font-semibold">
+          <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-ping" />
+          Loading your TEXVIC workspace...
+        </div>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return <AuthScreen onAuthenticated={handleAuthenticated} />;
+  }
+
   return (
     <div className={`min-h-screen flex flex-col font-sans selection:bg-pink-500/30 selection:text-pink-200 transition-colors duration-300 ${theme === 'light' ? 'bg-[#f8fafc] text-slate-900' : 'bg-[#0b0f17] text-slate-100'}`} data-theme={theme}>
       {/* Toast Notification */}
@@ -728,9 +813,52 @@ export default function App() {
         activeAccountId={activeAccountId}
         onSwitchAccount={handleSwitchAccount}
         onOpenPersonaModal={() => setIsPersonaModalOpen(true)}
+        currentUser={currentUser}
         theme={theme}
         onToggleTheme={toggleTheme}
       />
+
+      {!instagramConnected && !facebookConnected && !onboardingDismissed && (
+        <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 pt-4">
+          <div className="rounded-2xl bg-gradient-to-r from-cyan-950/60 via-slate-900/90 to-purple-950/60 border border-cyan-500/30 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
+            <div>
+              <p className="text-xs font-bold text-cyan-200">
+                Welcome to your personal TEXVIC workspace, {currentUser.name}!
+              </p>
+              <p className="text-[11px] text-slate-300 mt-0.5">
+                Connect your Instagram, YouTube, TikTok, or Facebook account and tune your Content DNA so autonomous Reels match your own brand & niche.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setAccountModalInitialChannel('instagram');
+                  setIsAccountModalOpen(true);
+                }}
+                className="px-3 py-1.5 rounded-lg text-xs font-bold bg-cyan-500 hover:bg-cyan-400 text-slate-950 transition-colors cursor-pointer"
+              >
+                Connect Accounts
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsPersonaModalOpen(true)}
+                className="px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
+              >
+                Set Niche & DNA
+              </button>
+              <button
+                type="button"
+                onClick={() => setOnboardingDismissed(true)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white"
+                title="Dismiss banner"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Account Connector Modal */}
       <AccountConnectorModal

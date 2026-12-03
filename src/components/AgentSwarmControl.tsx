@@ -109,7 +109,7 @@ export const AgentSwarmControl: React.FC<AgentSwarmControlProps> = ({ onShowToas
   // Credential & Cookie Login Modal States
   const [showLoginModal, setShowLoginModal] = useState<boolean>(false);
   const [loginTab, setLoginTab] = useState<'credentials' | 'cookie'>('credentials');
-  const [loginUsername, setLoginUsername] = useState<string>('theuntoldarch');
+  const [loginUsername, setLoginUsername] = useState<string>('');
   const [loginPassword, setLoginPassword] = useState<string>('');
   const [login2FACode, setLogin2FACode] = useState<string>('');
   const [cookieInput, setCookieInput] = useState<string>('');
@@ -122,7 +122,7 @@ export const AgentSwarmControl: React.FC<AgentSwarmControlProps> = ({ onShowToas
   // New Enhanced Features States
   const [surfingStories, setSurfingStories] = useState<boolean>(false);
   const [showCompetitorModal, setShowCompetitorModal] = useState<boolean>(false);
-  const [competitorInput, setCompetitorInput] = useState<string>('theuntoldarch');
+  const [competitorInput, setCompetitorInput] = useState<string>('');
   const [miningCompetitor, setMiningCompetitor] = useState<boolean>(false);
   const [minedHooks, setMinedHooks] = useState<any[]>([]);
   const [remoteTextInput, setRemoteTextInput] = useState<string>('');
@@ -873,7 +873,7 @@ export const AgentSwarmControl: React.FC<AgentSwarmControlProps> = ({ onShowToas
               Instagram Interaction & Community Swarm
             </h1>
             <p className="text-sm text-slate-400 max-w-2xl leading-relaxed">
-              Autonomous multi-agent collective governed in real time by <span className="text-emerald-400 font-semibold">Agent Sentinel</span>. Engages high-signal curiosity & mystery reels, delivers intriguing insights, and funnels organic viewers to <span className="text-pink-400 font-semibold">@theuntoldarch</span> while strictly complying with Instagram guidelines.
+              Autonomous multi-agent collective governed in real time by <span className="text-emerald-400 font-semibold">Agent Sentinel</span>. Engages relevant niche reels, delivers intriguing insights, and funnels organic viewers to <span className="text-pink-400 font-semibold">your connected account</span> while strictly complying with Instagram guidelines.
             </p>
           </div>
 
@@ -969,7 +969,7 @@ export const AgentSwarmControl: React.FC<AgentSwarmControlProps> = ({ onShowToas
                   <span className="text-xs font-normal text-emerald-400 font-mono">(Supreme Growth Commander)</span>
                 </h2>
                 <p className="text-xs text-slate-300 max-w-2xl leading-relaxed">
-                  Supreme autonomous commander of the <span className="text-emerald-300 font-semibold">@theuntoldarch</span> collective. Spawns, deletes, and commands sub-agents, executes manual owner directives, monitors community compliance, and drives organic account growth.
+                  Supreme autonomous commander of your engagement swarm. Spawns, deletes, and commands sub-agents, executes manual directives, monitors community compliance, and drives organic account growth.
                 </p>
               </div>
             </div>

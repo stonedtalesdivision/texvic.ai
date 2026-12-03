@@ -1,28 +1,44 @@
 import crypto from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
+import {
+  type AppUser,
+  authenticateUser,
+  cleanupExpiredUserSessions,
+  createUserAccount,
+  createUserSession,
+  deleteUserSession,
+  getSessionUser,
+  getUserById
+} from "./database.js";
+import { DEFAULT_OWNER_USER_ID, runWithUserContext } from "./requestContext.js";
 
-type Session = {
-  expiresAt: number;
-};
-
-const sessions = new Map<string, Session>();
 const failedLogins = new Map<string, { count: number; blockedUntil: number }>();
 
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_FAILED_LOGINS = 8;
-const COOKIE_NAME = "texvic_owner_session";
+const COOKIE_NAME = "texvic_session";
+const LEGACY_COOKIE_NAME = "texvic_owner_session";
 
-const PUBLIC_PATHS = new Set([
+const PUBLIC_EXACT_PATHS = new Set([
+  "/",
   "/owner-login",
+  "/login",
+  "/signup",
+  "/register",
+  "/api/auth/login",
+  "/api/auth/register",
+  "/api/auth/logout",
+  "/api/auth/me",
   "/api/auth/owner/login",
   "/api/auth/owner/logout",
   "/api/auth/owner/status",
   "/auth/instagram/callback",
   "/auth/instagram/callback/",
+  "/auth/youtube/callback",
+  "/auth/tiktok/callback",
   "/api/webhooks/instagram",
   "/api/video-worker/claim",
-  "/api/video-worker/jobs/",
   "/api/health",
   "/api/auth/instagram/sync-token",
 ]);
@@ -89,52 +105,60 @@ function verifyPassword(password: string, encodedHash: string): boolean {
   }
 }
 
-function issueSession(res: Response, req?: Request): void {
-  const token = crypto.randomBytes(32).toString("base64url");
-  sessions.set(token, { expiresAt: Date.now() + SESSION_TTL_MS });
-
-  const isHttps = Boolean(
-    (req && (req.protocol === "https" || req.get("x-forwarded-proto") === "https")) ||
-    (process.env.NODE_ENV === "production" && process.env.APP_URL?.startsWith("https"))
-  );
-  const secureFlag = isHttps ? " Secure;" : "";
-
-  res.setHeader(
-    "Set-Cookie",
-    `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly;${secureFlag} SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`
+function isOwnerPasswordValid(password: string): boolean {
+  const passwordHash = process.env.TEXVIC_OWNER_PASSWORD_HASH || "";
+  const plainPassword = process.env.TEXVIC_OWNER_PASSWORD || "";
+  return Boolean(
+    (plainPassword && constantTimeStringEqual(password, plainPassword)) ||
+    (passwordHash && verifyPassword(password, passwordHash))
   );
 }
 
-function clearSession(res: Response, req?: Request): void {
+function issueUserCookie(res: Response, userId: string, req?: Request): void {
+  const token = createUserSession(userId, SESSION_TTL_MS);
   const isHttps = Boolean(
     (req && (req.protocol === "https" || req.get("x-forwarded-proto") === "https")) ||
     (process.env.NODE_ENV === "production" && process.env.APP_URL?.startsWith("https"))
   );
   const secureFlag = isHttps ? " Secure;" : "";
 
-  res.setHeader(
-    "Set-Cookie",
-    `${COOKIE_NAME}=; Path=/; HttpOnly;${secureFlag} SameSite=Lax; Max-Age=0`
+  res.setHeader("Set-Cookie", [
+    `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly;${secureFlag} SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
+    `${LEGACY_COOKIE_NAME}=; Path=/; HttpOnly;${secureFlag} SameSite=Lax; Max-Age=0`
+  ]);
+}
+
+function clearSessionCookie(res: Response, req?: Request): void {
+  const isHttps = Boolean(
+    (req && (req.protocol === "https" || req.get("x-forwarded-proto") === "https")) ||
+    (process.env.NODE_ENV === "production" && process.env.APP_URL?.startsWith("https"))
   );
+  const secureFlag = isHttps ? " Secure;" : "";
+
+  res.setHeader("Set-Cookie", [
+    `${COOKIE_NAME}=; Path=/; HttpOnly;${secureFlag} SameSite=Lax; Max-Age=0`,
+    `${LEGACY_COOKIE_NAME}=; Path=/; HttpOnly;${secureFlag} SameSite=Lax; Max-Age=0`
+  ]);
+}
+
+function extractSessionToken(req: Request): string | undefined {
+  const cookies = parseCookies(req.headers.cookie);
+  return cookies[COOKIE_NAME] || cookies[LEGACY_COOKIE_NAME] || undefined;
+}
+
+export function getAuthenticatedSessionUser(req: Request): AppUser | null {
+  const token = extractSessionToken(req);
+  if (!token) return null;
+  return getSessionUser(token);
 }
 
 export function hasValidSession(req: Request): boolean {
-  const token = parseCookies(req.headers.cookie)[COOKIE_NAME];
-  if (!token) return false;
-
-  const session = sessions.get(token);
-  if (!session) return false;
-
-  if (session.expiresAt <= Date.now()) {
-    sessions.delete(token);
-    return false;
-  }
-
-  return true;
+  return Boolean(getAuthenticatedSessionUser(req));
 }
 
 export function isAuthorizedAdminRequest(req: Request): boolean {
-  if (hasValidSession(req)) return true;
+  const user = getAuthenticatedSessionUser(req);
+  if (user && user.role === "owner") return true;
 
   const headerKey = String(
     req.headers["x-admin-key"] ||
@@ -156,9 +180,21 @@ export function isAuthorizedAdminRequest(req: Request): boolean {
   return false;
 }
 
-function isPublicPath(req: Request): boolean {
-  if (PUBLIC_PATHS.has(req.path)) return true;
-  return req.path.startsWith("/api/video-worker/jobs/") || req.path.startsWith("/media/reels/") || req.path.startsWith("/media/posts/");
+function isPublicStaticOrAuthPath(req: Request): boolean {
+  if (PUBLIC_EXACT_PATHS.has(req.path)) return true;
+  if (
+    req.path.startsWith("/assets/") ||
+    req.path.startsWith("/api/video-worker/jobs/") ||
+    req.path.startsWith("/media/reels/") ||
+    req.path.startsWith("/media/posts/")
+  ) {
+    return true;
+  }
+  // Allow SPA static assets (root index.html, icons, vite client modules in dev) so unauthenticated visitors render React Login/Signup UI
+  if (!req.path.startsWith("/api/")) {
+    return true;
+  }
+  return false;
 }
 
 function loginPage(error = ""): string {
@@ -175,7 +211,7 @@ function loginPage(error = ""): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>TEXVIC — Owner Access</title>
+<title>TEXVIC — Workspace Sign In</title>
 <style>
 *{box-sizing:border-box}body{margin:0;min-height:100vh;background:#080b12;color:#f8fafc;font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;display:grid;place-items:center;padding:24px}
 .card{width:min(420px,100%);background:rgba(15,23,42,.82);border:1px solid rgba(148,163,184,.18);border-radius:24px;padding:32px;box-shadow:0 24px 80px rgba(0,0,0,.45);backdrop-filter:blur(18px)}
@@ -192,51 +228,59 @@ button{width:100%;margin-top:16px;padding:13px;border:0;border-radius:12px;backg
 <body>
 <form class="card" method="post" action="/owner-login">
 <div class="logo">TX</div>
-<div class="badge">OWNER ACCESS ONLY</div>
+<div class="badge">OWNER ACCESS</div>
 <h1>Welcome to TEXVIC</h1>
-<p>This dashboard is private. Authenticate with the owner credential to continue.</p>
+<p>Sign in with the owner password or <a href="/" style="color:#38bdf8">open the multi-user app portal</a>.</p>
 ${escapedError ? `<div class="error">${escapedError}</div>` : ""}
 <label for="password">Owner password</label>
 <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
-<button type="submit">Unlock TEXVIC</button>
+<button type="submit">Unlock Owner Workspace</button>
 </form>
 </body>
 </html>`;
 }
 
 export function ownerAuthMiddleware(req: Request, res: Response, next: NextFunction): void {
-  if (req.method === "OPTIONS" || isPublicPath(req)) {
-    next();
+  const sessionUser = getAuthenticatedSessionUser(req);
+
+  if (req.method === "OPTIONS" || isPublicStaticOrAuthPath(req)) {
+    if (sessionUser) {
+      (req as any).user = sessionUser;
+      (req as any).userId = sessionUser.id;
+      runWithUserContext(sessionUser.id, () => next());
+    } else {
+      next();
+    }
     return;
   }
 
   // 1. Cross-Site Request Forgery (CSRF) & Origin Defense
-  const origin = req.headers.origin ? String(req.headers.origin) : '';
-  const secFetchSite = req.headers['sec-fetch-site'] ? String(req.headers['sec-fetch-site']) : '';
-  const currentHost = String(req.get('host') || '').toLowerCase();
-  const forwardedHost = String(req.headers['x-forwarded-host'] || '').toLowerCase();
+  const origin = req.headers.origin ? String(req.headers.origin) : "";
+  const secFetchSite = req.headers["sec-fetch-site"] ? String(req.headers["sec-fetch-site"]) : "";
+  const currentHost = String(req.get("host") || "").toLowerCase();
+  const forwardedHost = String(req.headers["x-forwarded-host"] || "").toLowerCase();
 
   if (origin) {
     try {
       const originHost = new URL(origin).host.toLowerCase();
-      let appUrlHost = '';
+      let appUrlHost = "";
       if (process.env.APP_URL) {
         try { appUrlHost = new URL(process.env.APP_URL).host.toLowerCase(); } catch {}
       }
       const isAllowedOrigin =
         originHost === currentHost ||
-        (forwardedHost && (originHost === forwardedHost || originHost === forwardedHost.split(':')[0])) ||
+        (forwardedHost && (originHost === forwardedHost || originHost === forwardedHost.split(":")[0])) ||
         (appUrlHost && originHost === appUrlHost) ||
-        originHost.endsWith('.trycloudflare.com') ||
-        originHost.endsWith('.cloudflarestream.com') ||
-        originHost === 'texvic.ai' ||
-        originHost.endsWith('.texvic.ai') ||
-        originHost === 'texvic.tech' ||
-        originHost.endsWith('.texvic.tech') ||
-        originHost.startsWith('localhost') ||
-        originHost.startsWith('127.0.0.1');
+        originHost.endsWith(".trycloudflare.com") ||
+        originHost.endsWith(".cloudflarestream.com") ||
+        originHost === "texvic.ai" ||
+        originHost.endsWith(".texvic.ai") ||
+        originHost === "texvic.tech" ||
+        originHost.endsWith(".texvic.tech") ||
+        originHost.startsWith("localhost") ||
+        originHost.startsWith("127.0.0.1");
 
-      if (!isAllowedOrigin && !hasValidSession(req)) {
+      if (!isAllowedOrigin && !sessionUser) {
         res.status(403).json({ success: false, error: "Cross-origin request rejected." });
         return;
       }
@@ -244,42 +288,112 @@ export function ownerAuthMiddleware(req: Request, res: Response, next: NextFunct
       res.status(403).json({ success: false, error: "Malformed Origin header." });
       return;
     }
-  } else if (secFetchSite === 'cross-site' && !hasValidSession(req)) {
+  } else if (secFetchSite === "cross-site" && !sessionUser) {
     res.status(403).json({ success: false, error: "Cross-site request rejected." });
     return;
   }
 
-  // 2. Check reverse proxy headers
+  // 2. Authenticated multi-user session -> scope request strictly to sessionUser.id
+  if (sessionUser) {
+    (req as any).user = sessionUser;
+    (req as any).userId = sessionUser.id;
+    runWithUserContext(sessionUser.id, () => next());
+    return;
+  }
+
+  // 3. Direct non-proxied loopback fallback (local curl/dev testing only) OR admin API key
   const hasProxyHeader = Boolean(
     req.headers["cf-connecting-ip"] ||
     req.headers["x-forwarded-for"] ||
     req.headers["x-real-ip"]
   );
-
-  const host = currentHost;
-  const isExternalHost = !host.startsWith("localhost") && !host.startsWith("127.0.0.1");
+  const isExternalHost = !currentHost.startsWith("localhost") && !currentHost.startsWith("127.0.0.1");
   const ip = req.ip || req.socket.remoteAddress || "";
-  
-  // Direct loopback is trusted ONLY for non-proxied local requests with valid local origin
   const isDirectLoopback = !hasProxyHeader && !isExternalHost && (ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1");
 
-  // Mutating requests or live stream across loopback still require valid session or same-origin
-  if (hasValidSession(req) || (isDirectLoopback && (!origin || origin.includes(currentHost)))) {
-    next();
+  if (isAuthorizedAdminRequest(req) || (isDirectLoopback && (!origin || origin.includes(currentHost)))) {
+    const owner = getUserById(DEFAULT_OWNER_USER_ID);
+    if (owner) (req as any).user = owner;
+    (req as any).userId = DEFAULT_OWNER_USER_ID;
+    runWithUserContext(DEFAULT_OWNER_USER_ID, () => next());
     return;
   }
 
-  if (req.path.startsWith("/api/")) {
-    res.status(401).json({ success: false, error: "Owner authentication required." });
-    return;
-  }
-
-  res.redirect("/owner-login");
+  res.status(401).json({ success: false, error: "Authentication required. Please sign in or create an account." });
 }
 
 export function ownerAuthRoutes(req: Request, res: Response): boolean {
+  // Multi-user Registration
+  if (req.method === "POST" && req.path === "/api/auth/register") {
+    const { email, name, password } = req.body || {};
+    const result = createUserAccount({ email, name, password });
+    if (!result.success || !result.user) {
+      res.status(400).json({ success: false, error: result.error || "Registration failed." });
+      return true;
+    }
+    issueUserCookie(res, result.user.id, req);
+    res.status(201).json({ success: true, user: result.user });
+    return true;
+  }
+
+  // Multi-user Email + Password Login (also accepts owner password for owner workspace)
+  if (req.method === "POST" && req.path === "/api/auth/login") {
+    const ip = getClientIp(req);
+    const now = Date.now();
+    const state = failedLogins.get(ip);
+
+    if (state && state.blockedUntil > now) {
+      res.status(429).json({ success: false, error: "Too many failed login attempts. Try again in a few minutes." });
+      return true;
+    }
+
+    const email = typeof req.body?.email === "string" ? req.body.email.trim() : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+
+    let user = email ? authenticateUser(email, password) : null;
+    if (!user && isOwnerPasswordValid(password)) {
+      const ownerUser = getUserById(DEFAULT_OWNER_USER_ID);
+      if (!email || (ownerUser && ownerUser.email.toLowerCase() === email.toLowerCase())) {
+        user = ownerUser;
+      }
+    }
+
+    if (!user) {
+      const nextState = state && state.blockedUntil <= now
+        ? { count: state.count + 1, blockedUntil: 0 }
+        : { count: 1, blockedUntil: 0 };
+      if (nextState.count >= MAX_FAILED_LOGINS) {
+        nextState.blockedUntil = now + LOGIN_WINDOW_MS;
+      }
+      failedLogins.set(ip, nextState);
+      res.status(401).json({ success: false, error: "Invalid email or password." });
+      return true;
+    }
+
+    failedLogins.delete(ip);
+    issueUserCookie(res, user.id, req);
+    res.json({ success: true, user });
+    return true;
+  }
+
+  // Current Authenticated User Info
+  if (req.method === "GET" && req.path === "/api/auth/me") {
+    const user = getAuthenticatedSessionUser(req);
+    res.json({ success: true, authenticated: Boolean(user), user: user || null });
+    return true;
+  }
+
+  // Logout (both multi-user & legacy owner logout paths)
+  if (req.method === "POST" && (req.path === "/api/auth/logout" || req.path === "/api/auth/owner/logout")) {
+    deleteUserSession(extractSessionToken(req));
+    clearSessionCookie(res, req);
+    res.json({ success: true });
+    return true;
+  }
+
+  // Legacy Owner Login Page
   if (req.method === "GET" && req.path === "/owner-login") {
-    if (hasValidSession(req)) {
+    if (getAuthenticatedSessionUser(req)) {
       res.redirect("/");
     } else {
       res.status(200).type("html").send(loginPage());
@@ -287,45 +401,44 @@ export function ownerAuthRoutes(req: Request, res: Response): boolean {
     return true;
   }
 
+  // Legacy Owner Password Login
   if (req.method === "POST" && (req.path === "/owner-login" || req.path === "/api/auth/owner/login")) {
     const ip = getClientIp(req);
     const now = Date.now();
     const state = failedLogins.get(ip);
 
     if (state && state.blockedUntil > now) {
-      res.status(429).type("html").send(loginPage("Too many failed attempts. Try again in a few minutes."));
+      if (req.path.startsWith("/api/")) {
+        res.status(429).json({ success: false, error: "Too many failed attempts. Try again in a few minutes." });
+      } else {
+        res.status(429).type("html").send(loginPage("Too many failed attempts. Try again in a few minutes."));
+      }
       return true;
     }
 
     const password = typeof req.body?.password === "string" ? req.body.password : "";
-    const passwordHash = process.env.TEXVIC_OWNER_PASSWORD_HASH || "";
-    const plainPassword = process.env.TEXVIC_OWNER_PASSWORD || "";
-
-    const isMatch = Boolean(
-      (plainPassword && constantTimeStringEqual(password, plainPassword)) ||
-      (passwordHash && verifyPassword(password, passwordHash))
-    );
-
-    if (!isMatch) {
+    if (!isOwnerPasswordValid(password)) {
       const nextState = state && state.blockedUntil <= now
         ? { count: state.count + 1, blockedUntil: 0 }
         : { count: 1, blockedUntil: 0 };
-
       if (nextState.count >= MAX_FAILED_LOGINS) {
         nextState.blockedUntil = now + LOGIN_WINDOW_MS;
       }
-
       failedLogins.set(ip, nextState);
-      res.status(401).type("html").send(loginPage("Invalid owner password."));
+      if (req.path.startsWith("/api/")) {
+        res.status(401).json({ success: false, error: "Invalid owner password." });
+      } else {
+        res.status(401).type("html").send(loginPage("Invalid owner password."));
+      }
       return true;
     }
 
     failedLogins.delete(ip);
-    issueSession(res, req);
+    issueUserCookie(res, DEFAULT_OWNER_USER_ID, req);
 
-    const isExplicitApiCall = req.path.startsWith('/api/') && req.is('json') && !req.headers.accept?.includes('text/html');
+    const isExplicitApiCall = req.path.startsWith("/api/") && (req.is("json") || !req.headers.accept?.includes("text/html"));
     if (isExplicitApiCall) {
-      res.json({ success: true });
+      res.json({ success: true, user: getUserById(DEFAULT_OWNER_USER_ID) });
       return true;
     }
 
@@ -333,16 +446,9 @@ export function ownerAuthRoutes(req: Request, res: Response): boolean {
     return true;
   }
 
-  if (req.method === "POST" && req.path === "/api/auth/owner/logout") {
-    const token = parseCookies(req.headers.cookie)[COOKIE_NAME];
-    if (token) sessions.delete(token);
-    clearSession(res, req);
-    res.json({ success: true });
-    return true;
-  }
-
   if (req.method === "GET" && req.path === "/api/auth/owner/status") {
-    res.json({ success: true, authenticated: hasValidSession(req) });
+    const user = getAuthenticatedSessionUser(req);
+    res.json({ success: true, authenticated: Boolean(user), user: user || null });
     return true;
   }
 
@@ -350,11 +456,10 @@ export function ownerAuthRoutes(req: Request, res: Response): boolean {
 }
 
 export function startAuthMaintenance(): void {
+  cleanupExpiredUserSessions();
   setInterval(() => {
+    cleanupExpiredUserSessions();
     const now = Date.now();
-    for (const [token, session] of sessions) {
-      if (session.expiresAt <= now) sessions.delete(token);
-    }
     for (const [ip, state] of failedLogins) {
       if (state.blockedUntil && state.blockedUntil <= now) failedLogins.delete(ip);
     }

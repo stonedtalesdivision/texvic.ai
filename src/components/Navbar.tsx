@@ -20,6 +20,7 @@ interface NavbarProps {
   activeAccountId?: string;
   onSwitchAccount?: (accountId: string) => void;
   onOpenPersonaModal?: () => void;
+  currentUser?: { id?: string; name: string; email: string; role?: string } | null;
   theme?: 'dark' | 'light';
   onToggleTheme?: () => void;
 }
@@ -41,6 +42,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   activeAccountId = 'instagram_primary',
   onSwitchAccount,
   onOpenPersonaModal,
+  currentUser = null,
   theme = 'dark',
   onToggleTheme
 }) => {
@@ -86,7 +88,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             <div>
               <div className="flex items-center gap-2">
                 <span className="font-bold text-white tracking-tight flex items-center gap-1.5 text-base group-hover:text-pink-300 transition-colors">
-                  {analytics.profile.name || 'The Untold Archive'}
+                  {analytics.profile.name || currentUser?.name || 'Creator Studio'}
                   {instagramConnected && <CheckCircle2 className="w-4 h-4 text-sky-400 fill-sky-400/20" />}
                   <ChevronDown className="w-3.5 h-3.5 text-slate-400 group-hover:text-white transition-transform" />
                 </span>
@@ -253,12 +255,19 @@ export const Navbar: React.FC<NavbarProps> = ({
             </div>
           )}
 
+          {currentUser && (
+            <div className="hidden lg:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900/70 border border-slate-800 text-[11px] text-slate-300" title={currentUser.email}>
+              <span className="w-2 h-2 rounded-full bg-cyan-400" />
+              <span className="font-semibold max-w-[110px] truncate">{currentUser.name || currentUser.email}</span>
+            </div>
+          )}
+
           {onLogout && (
             <button
               type="button"
               onClick={onLogout}
               className="px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-900 hover:bg-red-500/10 text-slate-300 hover:text-red-300 border border-slate-700 hover:border-red-500/40 flex items-center gap-1.5 transition-colors"
-              title="Lock TEXVIC and sign out"
+              title="Sign out of your workspace"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Logout</span>

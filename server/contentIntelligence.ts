@@ -453,13 +453,20 @@ export function auditReelPackage(pkg: Partial<CuratedReelPackage>): EditorialAud
  * Conducts structured research on a vertical subject using Gemini Search Grounding
  * with graceful fallback to transparent, non-fabricated trend synthesis.
  */
+function isDocumentaryPersona(persona?: any, vertical?: ContentVertical): boolean {
+  const haystack = `${persona?.brand || ''} ${persona?.handle || ''} ${persona?.niche || ''} ${vertical?.niche || ''}`;
+  return /untold|archive|mystery|history|classified|declassified|unexplained/i.test(haystack);
+}
+
 export async function conductDocumentaryResearch(
   vertical: ContentVertical,
   avoidTopics: string[] = []
 ): Promise<ResearchDossier> {
   const apiKey = process.env.GEMINI_API_KEY;
   const persona = getActivePersona();
-  const brandName = persona.brand || 'The Untold Archive';
+  const brandName = persona.brand || 'Creator Studio';
+  const brandHandle = persona.handle || '@creator';
+  const docMode = isDocumentaryPersona(persona, vertical);
   const conciseAvoidList = avoidTopics
     .map(t => String(t || '').trim())
     .filter(t => t.length >= 4 && t.length <= 120)
@@ -473,7 +480,8 @@ export async function conductDocumentaryResearch(
   ];
   const assignedRegion = regionalFocusPool[Math.floor(Math.random() * regionalFocusPool.length)];
 
-  const prompt = `You are the Lead Investigative Researcher for ${brandName} (@theuntoldarch).
+  const prompt = docMode
+    ? `You are the Lead Investigative Researcher for ${brandName} (${brandHandle}).
 Focus Vertical: "${vertical.niche}" [${vertical.badge}].
 Vertical Description: ${vertical.description}.
 Geographic Spotlight for THIS story (pick an unexpected true case from here if possible): ${assignedRegion}.
@@ -517,7 +525,41 @@ Return ONLY valid JSON matching this schema:
     "Myths or exaggerated claims to avoid or debunk"
   ],
   "simplifiedStoryBeatMap": {
-    "hookBeat": "Surprising real fact or question that hooks within 3 seconds for a global audience",
+    "hookBeat": "Surprising real fact or question that hooks within 3 seconds for a global audience",`
+    : `You are the Lead Content Researcher and Viral Strategist for ${brandName} (${brandHandle}).
+Target Niche: "${vertical.niche}" [${vertical.badge}].
+Creator Audience: ${persona.audience || 'Curious Instagram Reels & YouTube Shorts viewers'}.
+Core Content Pillars: ${(vertical.pillars || [vertical.niche]).join("; ")}.
+
+Select ONE specific, real-world, high-value story, case study, breakthrough, myth-bust, or actionable insight strictly within "${vertical.niche}".
+Do NOT repeat any of these recently covered subjects:
+${conciseAvoidList.length ? conciseAvoidList.map(t => `- ${t}`).join('\n') : '- none'}
+
+RESEARCH MANDATES:
+1. PICK ONE CONCRETE SUBJECT: Avoid broad generic summaries ("AI is changing everything"). Pick one specific tool, study, mechanism, case study, or counterintuitive finding in "${vertical.niche}".
+2. GROUND IN REAL EVIDENCE: Include concrete numbers, mechanisms, sources, or verifiable real-world examples. Never fabricate URLs or studies.
+3. AUDIENCE CLARITY: Frame for everyday viewers in this niche in punchy, conversational English.
+
+Return ONLY valid JSON matching this schema:
+{
+  "subject": "Clear, specific topic headline in ${vertical.niche}",
+  "pillar": "${vertical.niche}",
+  "centralPremise": "The surprising counterintuitive insight or real story that makes viewers stop scrolling.",
+  "targetAudience": "${persona.audience || 'Instagram viewers in ' + vertical.niche}",
+  "centralMessage": "The single sharpest takeaway in plain English",
+  "verifiedFacts": [
+    "Concrete factual point 1 with specific metric or example",
+    "Concrete factual point 2 explaining how or why it works",
+    "Concrete factual point 3 showing the real-world outcome"
+  ],
+  "uncertaintiesOrLimits": [
+    "Key nuance, limitation, or debate around this subject"
+  ],
+  "commonMisconceptions": [
+    "Common myth people believe that this story debunks"
+  ],
+  "simplifiedStoryBeatMap": {
+    "hookBeat": "Surprising contrarian claim or question that hooks within 3 seconds",
     "explanationBeats": [
       "Step 1: How it started in simple everyday words",
       "Step 2: The key event or discovery and why it mattered globally"
@@ -580,7 +622,8 @@ Return ONLY valid JSON matching this schema:
     // 2. Direct Gemini Deep Knowledge Research (Zero search tools = ZERO 429 quota errors!)
     try {
       const ai = new GoogleGenAI({ apiKey });
-      const directPrompt = `You are the Lead Investigative Researcher for ${brandName} (@theuntoldarch).
+      const directPrompt = docMode
+        ? `You are the Lead Investigative Researcher for ${brandName} (${brandHandle}).
 Focus Vertical: "${vertical.niche}" [${vertical.badge}].
 Vertical Description: ${vertical.description}.
 Pillars: ${vertical.pillars.join("; ")}.
@@ -600,7 +643,21 @@ RESEARCH & FACT-CHECKING MANDATES (CRITICAL):
    - hookBeat: Engaging question or surprising fact for first 3 seconds.
    - explanationBeats: 2 to 3 step-by-step points in logical order.
    - resolutionBeat: Proper resolution and closure.
-5. RECORD CITATIONS: Actual archive, journal, or reliable publication names.
+5. RECORD CITATIONS: Actual archive, journal, or reliable publication names.`
+        : `You are the Lead Content Researcher for ${brandName} (${brandHandle}).
+Target Niche: "${vertical.niche}" [${vertical.badge}].
+Audience: ${persona.audience || 'Instagram Reels viewers'}.
+Pillars: ${(vertical.pillars || [vertical.niche]).join("; ")}.
+
+Select ONE completely unique, concrete subject, case study, contrarian insight, or practical story strictly within "${vertical.niche}".
+ABSOLUTELY NEVER REPEAT ANY of these previously covered subjects:
+${conciseAvoidList.map(t => `- ${t}`).join('\n')}
+
+RESEARCH MANDATES:
+1. Pick ONE concrete subject with real-world facts, numbers, or mechanisms.
+2. Frame simply for everyday viewers in plain conversational English.
+3. Build a hookBeat, 2-3 explanationBeats, and a crisp resolutionBeat.`
+        + `
 
 Return ONLY valid JSON matching this schema:
 {
@@ -2319,7 +2376,18 @@ export function generateDistinctReelHashtags(
   dossier: ResearchDossier,
   aiHashtags?: string[]
 ): string[] {
-  const brandTags = ['#theuntoldarchive', '#untoldhistory'];
+  const persona = getActivePersona();
+  const docMode = isDocumentaryPersona(persona);
+  const handleSlug = String(persona.handle || '@creator').replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'creator';
+  const nicheWords = String(persona.niche || dossier.pillar || 'storytelling')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(w => w.length >= 4 && !/^(with|from|this|that|your|daily|and|the|for)$/i.test(w));
+  const nicheSlug = nicheWords.slice(0, 2).join('') || 'creatorgrowth';
+  const brandTags = docMode
+    ? ['#theuntoldarchive', '#untoldhistory']
+    : Array.from(new Set([`#${handleSlug}`, `#${nicheSlug}`])).slice(0, 2);
 
   const stopWords = new Set([
     'this', 'that', 'with', 'from', 'have', 'will', 'case', 'file', 'mystery',
@@ -2369,8 +2437,10 @@ export function generateDistinctReelHashtags(
     candidateTags.push('#undergroundhistory', '#forgottenplaces', '#historicalmysteries');
   } else if (/ocean|sea|submarine|shipwreck|abyss|antarctic|glacier|ice|borehole/i.test(combinedContext)) {
     candidateTags.push('#earthmysteries', '#oceanmysteries', '#unsolvedmysteries');
-  } else {
+  } else if (docMode) {
     candidateTags.push('#historicalmysteries', '#unsolvedmysteries', '#historyuncovered');
+  } else if (nicheWords.length > 0) {
+    candidateTags.push(`#${nicheWords[0]}`, `#${nicheWords.slice(0, 2).join('')}`);
   }
 
   // Validate AI hashtags: require complete alphabetic/numeric hashtags 4..22 chars, no generic spam
@@ -2397,11 +2467,45 @@ export function generateDistinctReelHashtags(
 export function generateDynamicBespokeCaption(
   cleanSubject: string,
   dossier: ResearchDossier,
-  brandHandle: string = '@theuntoldarch'
+  brandHandle: string = '@creator'
 ): string {
+  const persona = getActivePersona();
+  const docMode = isDocumentaryPersona(persona);
   const fact0 = dossier.verifiedFacts[0] ? dossier.verifiedFacts[0].trim().replace(/\.+$/, '') : dossier.centralPremise;
   const fact1 = dossier.verifiedFacts[1] ? dossier.verifiedFacts[1].trim().replace(/\.+$/, '') : '';
   const aftermath = dossier.uncertaintiesOrLimits[0] ? dossier.uncertaintiesOrLimits[0].trim().replace(/\.+$/, '') : '';
+
+  if (!docMode) {
+    const universalStyles = [
+      () => [
+        `${cleanSubject}`,
+        '',
+        `${fact0}.`,
+        '',
+        fact1 ? `KEY DETAIL:\n${fact1}.` : '',
+        '',
+        aftermath ? `THE REALITY:\n${aftermath}.` : '',
+        '',
+        `What's your take on this? Drop your thoughts below 👇`,
+        '',
+        `💾 Save this for later | 📤 Share with someone who needs to see it`,
+        '',
+        `Follow ${brandHandle} for daily insights on ${persona.niche || 'this topic'}`
+      ].filter(Boolean).join('\n'),
+      () => [
+        `Most people overlook ${cleanSubject} — here is what actually matters:`,
+        '',
+        `1. ${fact0}.`,
+        fact1 ? `2. ${fact1}.` : '',
+        aftermath ? `3. ${aftermath}.` : '',
+        '',
+        `Agree or disagree? Let me know in the comments 👇`,
+        '',
+        `Follow ${brandHandle} for daily high-signal breakdowns.`
+      ].filter(Boolean).join('\n')
+    ];
+    return universalStyles[Math.floor(Math.random() * universalStyles.length)]();
+  }
 
   const styles = [
     // Style 1: Investigative Case File
@@ -2561,11 +2665,15 @@ export async function generateAiReelScript(
   caption: string;
   hashtags: string[];
 } | null> {
-  const brandName = persona?.brand || 'The Untold Archive';
-  const brandHandle = persona?.handle || '@theuntoldarch';
-  const cleanSubject = (dossier.subject || '').split(/[:\-\—\(]/)[0].trim() || 'This historical event';
+  const brandName = persona?.brand || 'Creator Studio';
+  const brandHandle = persona?.handle || '@creator';
+  const docMode = isDocumentaryPersona(persona, vertical);
+  const handleTag = `#${brandHandle.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'creator'}`;
+  const brandTagsPair = docMode ? ['#theuntoldarchive', '#untoldhistory'] : [handleTag, `#${(vertical.niche || 'reels').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 18) || 'growth'}`];
+  const cleanSubject = (dossier.subject || '').split(/[:\-\—\(]/)[0].trim() || 'This subject';
 
-  const prompt = `You are the Senior Documentary Director and Scriptwriter for "${brandName}" (${brandHandle}).
+  const prompt = docMode
+    ? `You are the Senior Documentary Director and Scriptwriter for "${brandName}" (${brandHandle}).
 Your mission is to produce a high-retention Instagram Reel & YouTube Short script in the 25 to 32 second sweet spot (~60 to 78 words total across exactly 4 chapters).
 Tone: 8th-grade reading level. Punchy, dark, conversational investigative storytelling. Zero textbook intros.
 
@@ -2612,7 +2720,31 @@ STRICT SCRIPTING & RETENTION RULES:
 4. BESPOKE INSTAGRAM CAPTION (120-150 WORDS) & NON-REPETITIVE HASHTAGS:
    - Write an investigative case file (~120-150 words) contrasting the official story with the physical evidence.
    - End with a specific debate question and a save/share CTA.
-   - "hashtags": 5 hashtags total (3 topic-specific + 2 brand tags: #theuntoldarchive, #untoldhistory).
+   - "hashtags": 5 hashtags total (3 topic-specific + 2 brand tags: ${brandTagsPair.join(', ')}).`
+    : `You are the Creative Director and Short-Form Scriptwriter for "${brandName}" (${brandHandle}) in the "${vertical.niche}" niche.
+Target Audience: ${persona?.audience || 'Instagram Reels & YouTube Shorts viewers'}.
+Mission: Write a high-retention 25-32 second Reel script (~60 to 78 words total across exactly 4 punchy chapters).
+
+TOPIC RESEARCH DOSSIER:
+Subject: "${dossier.subject}"
+Pillar/Niche: "${vertical.niche}"
+Central Premise: "${dossier.centralPremise}"
+Key Facts:
+${(dossier.verifiedFacts || []).map(f => `- ${f}`).join('\n')}
+
+SCRIPTING RULES:
+1. 4-CHAPTER STRUCTURE (~60-78 WORDS TOTAL):
+   - Chapter 1 (0-3s, 10-14 words): Pattern-interrupt hook about "${cleanSubject}". No fluffy intros like "Today we are talking about...".
+   - Chapter 2 (4-11s, 15-18 words): Why this matters and the context/problem.
+   - Chapter 3 (12-21s, 15-18 words): The core breakthrough, proof, or mechanism.
+   - Chapter 4 (22-30s, 12-16 words): Sharp closing takeaway that makes viewers save or send the reel.
+2. VISUAL CUTS PER CHAPTER:
+   - Generate 2-3 "cuts" per chapter using type: "motion_video" and concrete physical search queries (2-3 simple visual nouns/actions).
+3. CAPTION & HASHTAGS:
+   - Write a crisp 100-140 word caption summarizing the value and asking one engaging question.
+   - "hashtags": 5 hashtags total (3 topic-specific + ${brandTagsPair.join(', ')}).`;
+
+  const jsonSchemaInstruction = `
 
 Return ONLY valid JSON matching this schema:
 {
@@ -2631,8 +2763,8 @@ Return ONLY valid JSON matching this schema:
       "onScreenText": "3-5 BOLD WORDS",
       "transition": "cut",
       "bRollKeywords": ["concrete search query 1", "concrete search query 2"],
-      "archivalQuery": "Specific artifact or historical document query for Wikimedia",
-      "imagePrompt": "Cinematic 35mm documentary photography prompt...",
+      "archivalQuery": "Specific concrete visual query",
+      "imagePrompt": "High-contrast cinematic vertical 9:16 visual prompt...",
       "visualTheme": "minimal-dark",
       "visualFormat": "full-bleed-cinematic",
       "accentColor": "#d4af37",
@@ -2641,21 +2773,23 @@ Return ONLY valid JSON matching this schema:
         {
           "cutOrder": 1,
           "type": "motion_video",
-          "query": "dark vault door opening",
-          "description": "Dramatic slow push-in on heavy steel vault lock in low light"
+          "query": "concrete motion visual",
+          "description": "Dramatic cinematic shot opening the reel"
         },
         {
           "cutOrder": 2,
-          "type": "archival_image",
-          "query": "Specific artifact or historical document query for Wikimedia",
-          "description": "Archival photograph of the physical artifact or document"
+          "type": "${docMode ? 'archival_image' : 'motion_video'}",
+          "query": "Specific concrete visual query",
+          "description": "Supporting visual evidence or demonstration"
         }
       ]
     }
   ],
-  "caption": "Bespoke ~120-150-word investigative case file detailing the anomaly, evidence, and closing debate question.",
-  "hashtags": ["#<topic_entity>", "#<historical_era_or_region>", "#<topic_category>", "#theuntoldarchive", "#untoldhistory"]
+  "caption": "Engaging caption detailing the key insight and closing debate question.",
+  "hashtags": ["#topic1", "#topic2", "#topic3", "${brandTagsPair[0]}", "${brandTagsPair[1] || brandTagsPair[0]}"]
 }`;
+
+  const fullPrompt = `${prompt}${jsonSchemaInstruction}`;
 
   const isEspionageOrOperation = /operation|spy|espionage|sabotage|fbi|cia|kgb|heist|bank|theft|robbery|war|nazi|military|bunker|choke point|chokepoint/i.test(`${dossier.subject} ${vertical.niche} ${dossier.centralPremise}`);
 
@@ -2717,18 +2851,20 @@ Return ONLY valid JSON matching this schema:
     if (!parsed.caption || String(parsed.caption).trim().length < 80) {
       parsed.caption = generateDynamicBespokeCaption(cleanSubject, dossier, brandHandle);
     } else if (!/Save|💾|Share|📤/i.test(parsed.caption)) {
-      parsed.caption = parsed.caption.trim() + '\n\n💾 Save this file for your investigation | 📤 Share with someone who loves mysteries';
+      parsed.caption = parsed.caption.trim() + (docMode
+        ? '\n\n💾 Save this file for your investigation | 📤 Share with someone who loves mysteries'
+        : `\n\n💾 Save this reel for later | 📤 Share with someone interested in ${vertical.niche}`);
     }
 
     parsed.hashtags = generateDistinctReelHashtags(cleanSubject, dossier, parsed.hashtags);
     return true;
   };
 
-  // 1. Primary: Try Gemini Models (includes stable gemini-2.5-flash fallback)
+  // 1. Primary: Try Gemini Models
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
   if (apiKey && apiKey.length >= 5) {
     const ai = new GoogleGenAI({ apiKey });
-    const modelsToTry = ['gemini-3-flash-preview', 'gemini-3.1-flash-lite', 'gemini-3.8-flash'];
+    const modelsToTry = ['gemini-3-flash-preview', 'gemini-3.1-flash-lite'];
 
     for (const model of modelsToTry) {
       try {
@@ -2738,7 +2874,7 @@ Return ONLY valid JSON matching this schema:
         const response = await Promise.race([
           ai.models.generateContent({
             model,
-            contents: prompt,
+            contents: fullPrompt,
             config: {
               responseMimeType: 'application/json',
               temperature: 0.75
@@ -2781,8 +2917,8 @@ Return ONLY valid JSON matching this schema:
         body: JSON.stringify({
           model,
           messages: [
-            { role: 'system', content: 'You are the Lead Documentary Director for The Untold Archive. Return valid JSON only.' },
-            { role: 'user', content: prompt }
+            { role: 'system', content: `You are the Lead Creative Director for ${brandName}. Return valid JSON only.` },
+            { role: 'user', content: fullPrompt }
           ],
           temperature: 0.7,
           response_format: { type: 'json_object' }
@@ -2821,7 +2957,8 @@ export async function constructDocumentaryReelPackage(
   vertical: ContentVertical
 ): Promise<CuratedReelPackage> {
   const persona = getActivePersona();
-  const brandHandle = persona.handle || '@theuntoldarch';
+  const docMode = isDocumentaryPersona(persona, vertical);
+  const brandHandle = persona.handle || '@creator';
 
   // High-retention pacing: 4.5s min for tight Scene 1 hook, 7.5s max per scene, ~25-30s total
   const calcDuration = (script: string, minSec = 4.5): number => {
@@ -2840,9 +2977,11 @@ export async function constructDocumentaryReelPackage(
 
   const isOperationGenre = /operation|espionage|spy|sabotage|heist|infiltrat|military|covert|fbi|cia|pastorius/i.test(`${dossier.subject} ${dossier.centralPremise || ''}`);
 
-  const defaultChapterLabels = isOperationGenre
-    ? ['HIDDEN OPERATION', 'THE COVER STORY', 'THE FATAL MISTAKE', 'STILL CLASSIFIED']
-    : ['IMPOSSIBLE CLUE', 'THE OFFICIAL STORY', 'HIDDEN EVIDENCE', 'STILL UNSOLVED'];
+  const defaultChapterLabels = !docMode
+    ? ['THE HOOK', 'THE CONTEXT', 'THE INSIGHT', 'THE TAKEAWAY']
+    : (isOperationGenre
+      ? ['HIDDEN OPERATION', 'THE COVER STORY', 'THE FATAL MISTAKE', 'STILL CLASSIFIED']
+      : ['IMPOSSIBLE CLUE', 'THE OFFICIAL STORY', 'HIDDEN EVIDENCE', 'STILL UNSOLVED']);
 
   if (aiScript && Array.isArray(aiScript.scenes) && aiScript.scenes.length >= 3) {
     reelTitle = aiScript.title || reelTitle;
@@ -2935,13 +3074,19 @@ export async function constructDocumentaryReelPackage(
     const punchyPremise = rawPremise.replace(/^(In|During|On)\s+(?:[A-Za-z]+\s+)?\d{4},?\s+/i, '');
     const scene1Script = `${punchyPremise.charAt(0).toUpperCase() + punchyPremise.slice(1)}.`;
 
-    const scene2Script = isOperationGenre
-      ? `${fact0}. Officials kept the entire operation completely hidden from the public.`
-      : `${fact0}. For years, mainstream accounts dismissed it as nothing unusual.`;
-    const scene3Script = isOperationGenre
-      ? `Then everything unraveled: ${fact1 || fact0}. One overlooked detail exposed the whole plan.`
-      : `Then investigators found something they couldn't explain: ${fact1 || fact0}.`;
-    const scene4Script = `${aftermath || `Decades later, the real files on ${cleanSubject} are still sealed.`} Send this to someone who loves unexplained history.`;
+    const scene2Script = !docMode
+      ? `${fact0}. Most people miss how strongly this shapes real results in ${vertical.niche}.`
+      : (isOperationGenre
+          ? `${fact0}. Officials kept the entire operation completely hidden from the public.`
+          : `${fact0}. For years, mainstream accounts dismissed it as nothing unusual.`);
+    const scene3Script = !docMode
+      ? `Here is the key breakthrough: ${fact1 || fact0}.`
+      : (isOperationGenre
+          ? `Then everything unraveled: ${fact1 || fact0}. One overlooked detail exposed the whole plan.`
+          : `Then investigators found something they couldn't explain: ${fact1 || fact0}.`);
+    const scene4Script = !docMode
+      ? `${aftermath || `Keep this breakdown in mind next time you see ${cleanSubject}.`} Save this reel so you don't forget it.`
+      : `${aftermath || `Decades later, the real files on ${cleanSubject} are still sealed.`} Send this to someone who loves unexplained history.`;
 
     const rawSceneScripts = [
       { script: scene1Script, label: defaultChapterLabels[0], ctx: sc0Context, format: 'full-bleed-cinematic' as const, accent: BRAND_PALETTE.antiqueGold },

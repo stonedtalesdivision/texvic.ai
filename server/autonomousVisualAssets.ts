@@ -78,7 +78,7 @@ function themePalette(scene: any, index: number): { bg: string; accent: string }
 
 function sceneTitle(scene: any): string {
   const persona = getActivePersona();
-  const defaultBrand = persona.brand || 'THE UNTOLD ARCHIVE';
+  const defaultBrand = persona.brand || 'CREATOR STUDIO';
   return String(scene?.hookText || scene?.secondaryText || scene?.visualTheme || defaultBrand).trim().slice(0, 72);
 }
 
@@ -353,7 +353,7 @@ async function renderGeneratedScene(
   const accentHex = /^[0-9a-fA-F]{6}$/.test(rawAccent) ? rawAccent : palette.accent.replace('#', '');
 
   const persona = getActivePersona();
-  const cleanSubject = String(reel?.title || '').replace(/^(documented archival anomaly|declassified dossier|archival anomaly|case file|investigation file)[\s\:\-]+/i, '').split(/[:\-\—\(]/)[0].trim() || 'The Untold Archive Secret';
+  const cleanSubject = String(reel?.title || '').replace(/^(documented archival anomaly|declassified dossier|archival anomaly|case file|investigation file)[\s\:\-]+/i, '').split(/[:\-\—\(]/)[0].trim() || persona.brand || 'Featured Story';
   const topicContext = `${reel?.title || ''} ${reel?.niche || ''} ${scene?.headline || ''} ${scene?.subline || ''}`;
   const isSoftwareNiche = /software|programming|developer|coding|web dev|ai tools/i.test(String(reel?.niche || persona.niche || ''));
   const isPhysicalHardware = /humanoid|boston dynamics|physical robot|quadruped|drone flight|hardware chip fabrication|battery breakthrough/i.test(topicContext);
@@ -620,7 +620,7 @@ export async function ensureAutonomousVisualAssets(
 
   // Resilient fallback: If no scenes could be parsed from DB, synthesize a 6-chapter investigative documentary
   if (!scenes.length) {
-    const rawTitle = String(reel?.title || 'The Untold Archive Secret').trim();
+    const rawTitle = String(reel?.title || getActivePersona().brand || 'Featured Story').trim();
     const title = rawTitle
       .replace(/^(documented archival anomaly|declassified dossier|archival anomaly|case file|investigation file)[\s\:\-]+/i, '')
       .replace(/\s*\([^\)]*index[^\)]*\)/gi, '')

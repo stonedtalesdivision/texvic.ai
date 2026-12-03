@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { db } from './database.js';
+import { getCurrentUserId, DEFAULT_OWNER_USER_ID } from './requestContext.js';
 import { getDirSizeBytes } from './storageManager.js';
 
 const execFileAsync = promisify(execFile);
@@ -121,16 +122,17 @@ export async function saveUploadedAsset(file: {
   const probed = await probeMediaMetadata(targetPath, type);
 
   const createdAt = now();
+  const userId = getCurrentUserId();
   const category = options.category || 'custom-background';
   const userTags = Array.isArray(options.tags) ? options.tags : [];
   const tags = [...new Set(['user-upload', type, category, ...userTags])];
 
   db.prepare(`
     INSERT INTO media_assets
-      (id,type,filename,file_path,category,tags_json,duration,width,height,source,prompt,mood,camera,metadata_json,created_at,last_used_at,usage_count)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,0)
+      (id,user_id,type,filename,file_path,category,tags_json,duration,width,height,source,prompt,mood,camera,metadata_json,created_at,last_used_at,usage_count)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,0)
   `).run(
-    id, type, filename, targetPath, category, JSON.stringify(tags),
+    id, userId, type, filename, targetPath, category, JSON.stringify(tags),
     probed.duration, probed.width, probed.height, 'user-upload',
     options.category || 'Uploaded Background Asset', options.mood || null, null,
     JSON.stringify({
@@ -214,12 +216,13 @@ export async function registerAsset(input: {
   const target = path.join(ASSET_DIR, input.type, filename);
   await fs.copyFile(resolvedSource, target);
   const createdAt = now();
+  const userId = getCurrentUserId();
   db.prepare(`
     INSERT INTO media_assets
-      (id,type,filename,file_path,category,tags_json,duration,width,height,source,prompt,mood,camera,metadata_json,created_at,last_used_at,usage_count)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,0)
+      (id,user_id,type,filename,file_path,category,tags_json,duration,width,height,source,prompt,mood,camera,metadata_json,created_at,last_used_at,usage_count)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,0)
   `).run(
-    id, input.type, filename, target, input.category, JSON.stringify(input.tags || []),
+    id, userId, input.type, filename, target, input.category, JSON.stringify(input.tags || []),
     input.duration ?? null, input.width ?? null, input.height ?? null, input.source || 'manual',
     input.prompt ?? null, input.mood ?? null, input.camera ?? null, JSON.stringify(input.metadata || {}), createdAt
   );
@@ -227,7 +230,8 @@ export async function registerAsset(input: {
 }
 
 export function getAsset(id: string): MediaAsset | null {
-  const row = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(id) as any;
+  const userId = getCurrentUserId();
+  const row = db.prepare('SELECT * FROM media_assets WHERE id = ? AND user_id = ?').get(id, userId) as any;
   if (!row) return null;
 
   const validPath = resolveAssetDiskPath(row);
@@ -235,14 +239,14 @@ export function getAsset(id: string): MediaAsset | null {
     // Disk file was genuinely removed
     try {
       db.prepare('DELETE FROM asset_usage WHERE asset_id = ?').run(id);
-      db.prepare('DELETE FROM media_assets WHERE id = ?').run(id);
+      db.prepare('DELETE FROM media_assets WHERE id = ? AND user_id = ?').run(id, userId);
     } catch {}
     return null;
   }
 
   if (row.file_path !== validPath) {
     try {
-      db.prepare('UPDATE media_assets SET file_path = ? WHERE id = ?').run(validPath, id);
+      db.prepare('UPDATE media_assets SET file_path = ? WHERE id = ? AND user_id = ?').run(validPath, id, userId);
       row.file_path = validPath;
     } catch {}
   }
@@ -251,7 +255,8 @@ export function getAsset(id: string): MediaAsset | null {
 }
 
 export async function deleteAsset(id: string): Promise<boolean> {
-  const row = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(id) as any;
+  const userId = getCurrentUserId();
+  const row = db.prepare('SELECT * FROM media_assets WHERE id = ? AND user_id = ?').get(id, userId) as any;
   if (!row) return false;
 
   const validPath = resolveAssetDiskPath(row);
@@ -265,7 +270,7 @@ export async function deleteAsset(id: string): Promise<boolean> {
   }
 
   db.prepare('DELETE FROM asset_usage WHERE asset_id = ?').run(id);
-  db.prepare('DELETE FROM media_assets WHERE id = ?').run(id);
+  db.prepare('DELETE FROM media_assets WHERE id = ? AND user_id = ?').run(id, userId);
   return true;
 }
 
@@ -296,10 +301,10 @@ export async function syncAssetsFromDisk(): Promise<{ synced: number; pruned: nu
           
           db.prepare(`
             INSERT INTO media_assets
-              (id,type,filename,file_path,category,tags_json,duration,width,height,source,prompt,mood,camera,metadata_json,created_at,last_used_at,usage_count)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,0)
+              (id,user_id,type,filename,file_path,category,tags_json,duration,width,height,source,prompt,mood,camera,metadata_json,created_at,last_used_at,usage_count)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,0)
           `).run(
-            id, type, file, filePath, 'autonomous-engine',
+            id, DEFAULT_OWNER_USER_ID, type, file, filePath, 'autonomous-engine',
             JSON.stringify([type, 'autonomous-visual', 'reusable']),
             type === 'video' ? 8.0 : null,
             isPortrait ? 1080 : null,
@@ -326,12 +331,13 @@ export function listAssets(options: {
   tags?: string[];
   limit?: number;
 } = {}): MediaAsset[] {
+  const userId = getCurrentUserId();
   const limit = Math.min(Math.max(options.limit || 50, 1), 500);
-  const clauses: string[] = [];
-  const args: any[] = [];
+  const clauses: string[] = ['user_id = ?'];
+  const args: any[] = [userId];
   if (options.type) { clauses.push('type = ?'); args.push(options.type); }
   if (options.category) { clauses.push('category = ?'); args.push(options.category); }
-  const sql = `SELECT * FROM media_assets ${clauses.length ? 'WHERE ' + clauses.join(' AND ') : ''} ORDER BY created_at DESC LIMIT ?`;
+  const sql = `SELECT * FROM media_assets WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC LIMIT ?`;
   args.push(limit);
   const rows = db.prepare(sql).all(...args) as any[];
 
@@ -389,12 +395,13 @@ export function selectAssets(input: {
 }
 
 export function markAssetUsed(assetId: string, reelId: string, sceneNumber: number, transform: Record<string, unknown> = {}) {
+  const userId = getCurrentUserId();
   const timestamp = now();
-  db.prepare('UPDATE media_assets SET last_used_at = ?, usage_count = usage_count + 1 WHERE id = ?').run(timestamp, assetId);
+  db.prepare('UPDATE media_assets SET last_used_at = ?, usage_count = usage_count + 1 WHERE id = ? AND user_id = ?').run(timestamp, assetId, userId);
   db.prepare(`
-    INSERT INTO asset_usage (id, asset_id, reel_id, scene_number, transform_json, used_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(`usage-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, assetId, reelId, sceneNumber, JSON.stringify(transform), timestamp);
+    INSERT INTO asset_usage (id, user_id, asset_id, reel_id, scene_number, transform_json, used_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(`usage-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, userId, assetId, reelId, sceneNumber, JSON.stringify(transform), timestamp);
 }
 
 export async function getStorageStats() {
@@ -428,7 +435,8 @@ export async function getStorageStats() {
     }
   } catch {}
 
-  const publishedRow = db.prepare("SELECT count(*) as c FROM reels WHERE status = 'published'").get() as any;
+  const userId = getCurrentUserId();
+  const publishedRow = db.prepare("SELECT count(*) as c FROM reels WHERE user_id = ? AND status = 'published'").get(userId) as any;
   const publishedReelsCount = publishedRow?.c || 0;
 
   // Calculate auxiliary media and ephemeral cache folders

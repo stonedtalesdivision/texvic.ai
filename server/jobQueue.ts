@@ -1,4 +1,5 @@
-import { db, getFacebookPageConnection, getFacebookAccountConnection, getYouTubeConnection, getTikTokConnection } from './database.js';
+import { db, getActiveAccount, getAutonomousConfigForUser, findMatchingLeadTrigger, incrementLeadMagnetTrigger, getFacebookPageConnection, getFacebookAccountConnection, getYouTubeConnection, getTikTokConnection } from './database.js';
+import { DEFAULT_OWNER_USER_ID, getCurrentUserId, runWithUserContext } from './requestContext.js';
 import { decryptSecret } from './tokenVault.js';
 import { 
   fetchLiveInstagramInsights, 
@@ -45,45 +46,54 @@ export interface StrategyFeedback {
  * Enqueue a persistent background job into SQLite
  */
 export function enqueueJob(jobType: string, payload: any, runAt: Date = new Date()): string {
+  const userId = payload?.userId || getCurrentUserId();
+  const normalizedPayload = payload && typeof payload === 'object' ? { ...payload, userId } : { userId };
   const jobId = `job-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   const insert = db.prepare(`
     INSERT INTO background_jobs (
-      id, job_type, payload_json, run_at, status, attempts, last_error, executed_at, created_at
-    ) VALUES (?, ?, ?, ?, 'pending', 0, null, null, ?)
+      id, user_id, job_type, payload_json, run_at, status, attempts, last_error, executed_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, 'pending', 0, null, null, ?)
   `);
 
-  insert.run(jobId, jobType, JSON.stringify(payload), runAt.toISOString(), new Date().toISOString());
+  insert.run(jobId, userId, jobType, JSON.stringify(normalizedPayload), runAt.toISOString(), new Date().toISOString());
   return jobId;
 }
 
 /**
  * Computes the real Analytics → Strategy Feedback Loop from database metrics
  */
-export function computeStrategyFeedback(): StrategyFeedback {
+export function computeStrategyFeedback(userId: string = getCurrentUserId()): StrategyFeedback {
   const reelsQuery = db.prepare(`
     SELECT id, hook_score, retention_estimate, reach, views, likes, comments_count, duration, scenes_json, caption, created_at 
     FROM reels 
-    WHERE status = 'published'
+    WHERE user_id = ? AND status = 'published'
     ORDER BY created_at DESC 
     LIMIT 50
   `);
-  const publishedReels = reelsQuery.all() as any[];
+  const publishedReels = reelsQuery.all(userId) as any[];
 
   const persona = getActivePersona();
-  const defaultKeywords = [
-    "Declassified Archives",
-    "Documented History",
-    "Forbidden Geography",
-    "Scientific Discoveries",
-    "Cold War Intelligence",
-    "Hidden Infrastructure"
-  ];
+  const isDocNiche = /untold|archive|mystery|history|classified|declassified|unexplained/i.test(`${persona.brand} ${persona.niche}`);
+  const defaultKeywords = isDocNiche
+    ? [
+        "Declassified Archives",
+        "Documented History",
+        "Forbidden Geography",
+        "Scientific Discoveries",
+        "Cold War Intelligence",
+        "Hidden Infrastructure"
+      ]
+    : (persona.contentPillars && persona.contentPillars.length > 0
+        ? persona.contentPillars.slice(0, 6).map((p: any) => typeof p === 'string' ? p : String(p?.niche || persona.niche || 'Growth'))
+        : [persona.niche || "High-Retention Storytelling", "Hook Optimization", "Save-Worthy Breakdowns"]);
 
   if (publishedReels.length === 0) {
     return {
-      topHookPattern: "Concrete Entity & Documented Anomaly Pattern-Interrupt",
-      optimalPacing: "Cinematic push-in with documentary rhythmic cuts (2.2-2.5 words/sec)",
-      highRetentionAudioTempo: "115-125 BPM Atmospheric Documentary Baritone",
+      topHookPattern: isDocNiche
+        ? "Concrete Entity & Documented Anomaly Pattern-Interrupt"
+        : `High-Curiosity ${persona.niche || 'Creator'} Pattern-Interrupt Hook`,
+      optimalPacing: "Cinematic push-in with tight rhythmic cuts (2.2-2.5 words/sec)",
+      highRetentionAudioTempo: "115-125 BPM Atmospheric Narration with Punchy Sub-Bass",
       bestPostingHourUtc: 19,
       recommendedNicheKeywords: defaultKeywords,
       totalPostsAnalyzed: 0,
@@ -135,13 +145,14 @@ export function computeStrategyFeedback(): StrategyFeedback {
     lastAnalyzedAt: new Date().toISOString()
   };
 
-  // Update strategy feedback in autonomous_config table
+  // Update strategy feedback in user's autonomous_config row
+  getAutonomousConfigForUser(userId);
   const updateStmt = db.prepare(`
     UPDATE autonomous_config 
     SET strategy_feedback_json = ?, updated_at = ? 
-    WHERE id = 'default_config'
+    WHERE user_id = ?
   `);
-  updateStmt.run(JSON.stringify(feedback), new Date().toISOString());
+  updateStmt.run(JSON.stringify(feedback), new Date().toISOString(), userId);
 
   return feedback;
 }
@@ -159,7 +170,7 @@ export function startJobWorker() {
         ORDER BY run_at ASC 
         LIMIT 3
       `);
-      const jobs = selectJobs.all(nowIso) as unknown as BackgroundJob[];
+      const jobs = selectJobs.all(nowIso) as unknown as (BackgroundJob & { user_id?: string })[];
 
       for (const job of jobs) {
         // Mark as processing
@@ -170,13 +181,14 @@ export function startJobWorker() {
 
         try {
           const payload = JSON.parse(job.payload_json || '{}');
+          const jobUserId = job.user_id || payload.userId || DEFAULT_OWNER_USER_ID;
 
+          await runWithUserContext(jobUserId, async () => {
           switch (job.job_type) {
             case 'PUBLISH_SCHEDULED_REEL': {
-              const reelQuery = db.prepare('SELECT * FROM reels WHERE id = ?');
-              const reel = reelQuery.get(payload.reelId) as any;
-              const accountQuery = db.prepare('SELECT * FROM account_connections WHERE id = ?');
-              const account = accountQuery.get('instagram_primary') as any;
+              const reelQuery = db.prepare('SELECT * FROM reels WHERE id = ? AND user_id = ?');
+              const reel = reelQuery.get(payload.reelId, jobUserId) as any;
+              const account = getActiveAccount(jobUserId);
 
               const isIgReady = Boolean(account?.access_token && account?.account_id);
               const fbPageConn = getFacebookPageConnection();
@@ -228,7 +240,7 @@ export function startJobWorker() {
                     });
                     if (!fbPageResult.success && fbPageResult.error?.includes('Error validating access token')) {
                       try {
-                        db.prepare("UPDATE account_connections SET is_connected = 0 WHERE id = 'facebook_page'").run();
+                        db.prepare("UPDATE account_connections SET is_connected = 0 WHERE user_id = ? AND platform = 'facebook_page'").run(jobUserId);
                       } catch {}
                     }
                   } catch (fbPageErr: any) {
@@ -248,7 +260,7 @@ export function startJobWorker() {
                     });
                     if (!fbAccountResult.success && fbAccountResult.error?.includes('Error validating access token')) {
                       try {
-                        db.prepare("UPDATE account_connections SET is_connected = 0 WHERE id = 'facebook_account'").run();
+                        db.prepare("UPDATE account_connections SET is_connected = 0 WHERE user_id = ? AND platform = 'facebook_account'").run(jobUserId);
                       } catch {}
                     }
                   } catch (fbAccErr: any) {
@@ -367,18 +379,21 @@ export function startJobWorker() {
                   }
 
                   // Reset autonomous stage to idle now that publishing completed
-                  db.prepare(`UPDATE autonomous_config SET current_stage = 'idle', updated_at = ? WHERE id = 'default_config'`).run(publishedAt);
+                  db.prepare(`UPDATE autonomous_config SET current_stage = 'idle', updated_at = ? WHERE user_id = ?`).run(publishedAt, jobUserId);
 
                   // Feed the analytics loop immediately; the next background sync
                   // will hydrate reach, plays, likes, comments, shares and saves.
-                  enqueueJob('SYNC_INSTAGRAM_INSIGHTS', { reelId: reel.id, mediaId: pubResult.mediaId || null });
+                  enqueueJob('SYNC_INSTAGRAM_INSIGHTS', { reelId: reel.id, mediaId: pubResult.mediaId || null, userId: jobUserId });
                   if (pubResult.mediaId) {
-                    enqueueJob('SYNC_MEDIA_COMMENTS', { mediaId: pubResult.mediaId });
+                    enqueueJob('SYNC_MEDIA_COMMENTS', { mediaId: pubResult.mediaId, userId: jobUserId });
 
                     // Instant First Comment Kickstart: Seed creator discussion CTA immediately
                     try {
                       const persona = getActivePersona();
-                      const firstComment = `Comment 'ARCHIVE' below and I'll send you the declassified dossier + coordinates 📜 What is your theory on what actually occurred? 👇`;
+                      const isDocNiche = /untold|archive|mystery|history|classified|declassified|unexplained/i.test(`${persona.brand} ${persona.niche}`);
+                      const firstComment = isDocNiche
+                        ? `Comment 'ARCHIVE' below and I'll send you the declassified dossier + coordinates 📜 What is your theory on what actually occurred? 👇`
+                        : `Save this reel for later 📌 What's your honest take on this? Drop your thoughts below 👇`;
                       postCommentToMedia(pubResult.mediaId, firstComment, decryptSecret(account.access_token)).then(res => {
                         if (res.success) {
                           console.log(`[Job Queue] ✅ Instant first comment seeded on reel ${pubResult.mediaId} (Comment ID: ${res.commentId})`);
@@ -386,7 +401,7 @@ export function startJobWorker() {
                       }).catch(() => {});
                     } catch {}
                   }
-                  enqueueJob('ANALYTICS_STRATEGY_FEEDBACK', { reelId: reel.id });
+                  enqueueJob('ANALYTICS_STRATEGY_FEEDBACK', { reelId: reel.id, userId: jobUserId });
                 } else {
                   throw new Error(pubResult.error || 'Publishing reel failed');
                 }
@@ -397,8 +412,7 @@ export function startJobWorker() {
             }
 
             case 'SYNC_INSTAGRAM_INSIGHTS': {
-              const accountQuery = db.prepare('SELECT * FROM account_connections WHERE id = ?');
-              const account = accountQuery.get('instagram_primary') as any;
+              const account = getActiveAccount(jobUserId);
 
               if (account?.access_token && account?.account_id) {
                 const insightsRes = await fetchLiveInstagramInsights(account.account_id, decryptSecret(account.access_token));
@@ -423,10 +437,11 @@ export function startJobWorker() {
 
                   db.prepare(`
                     INSERT INTO insights_snapshots (
-                      id, timestamp, impressions, reach, profile_views, total_reel_plays, avg_watch_time, loop_completion_rate, engagement_rate, raw_metrics_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                      id, user_id, timestamp, impressions, reach, profile_views, total_reel_plays, avg_watch_time, loop_completion_rate, engagement_rate, raw_metrics_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                   `).run(
-                    `snap-${Date.now()}`,
+                    `snap-${jobUserId}-${Date.now()}`,
+                    jobUserId,
                     new Date().toISOString(),
                     effImpressions,
                     effReach,
@@ -443,10 +458,10 @@ export function startJobWorker() {
                     const updateReel = db.prepare(`
                       UPDATE reels 
                       SET reach = ?, views = ?, likes = ?, comments_count = ?, shares = ?, updated_at = ?
-                      WHERE ig_media_id = ?
+                      WHERE ig_media_id = ? AND user_id = ?
                     `);
                     for (const med of insightsRes.recentMediaInsights) {
-                      updateReel.run(med.reach, med.plays, med.likes, med.comments, med.shares, new Date().toISOString(), med.mediaId);
+                      updateReel.run(med.reach, med.plays, med.likes, med.comments, med.shares, new Date().toISOString(), med.mediaId, jobUserId);
                     }
                   }
                 }
@@ -455,21 +470,21 @@ export function startJobWorker() {
             }
 
             case 'SYNC_MEDIA_COMMENTS': {
-              const accountQuery = db.prepare('SELECT * FROM account_connections WHERE id = ?');
-              const account = accountQuery.get('instagram_primary') as any;
+              const account = getActiveAccount(jobUserId);
 
               if (account?.access_token && payload.mediaId) {
                 const commentsRes = await fetchLiveInstagramComments(payload.mediaId, decryptSecret(account.access_token));
                 if (commentsRes.success && commentsRes.comments) {
                   const insertComment = db.prepare(`
                     INSERT OR IGNORE INTO comments_inbox (
-                      id, ig_comment_id, ig_media_id, author_username, comment_text, timestamp, sentiment, reply_status, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'positive', 'pending', ?)
+                      id, user_id, ig_comment_id, ig_media_id, author_username, comment_text, timestamp, sentiment, reply_status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'positive', 'pending', ?)
                   `);
 
                   for (const c of commentsRes.comments) {
                     insertComment.run(
-                      `comm-${c.id}`,
+                      `comm-${jobUserId}-${c.id}`,
+                      jobUserId,
                       c.id,
                       payload.mediaId,
                       c.username,
@@ -478,7 +493,21 @@ export function startJobWorker() {
                       new Date().toISOString()
                     );
 
-                    // Check for universal auto-responder trigger keywords and high-intent requests
+                    // Check user's configured keyword triggers first
+                    const customTrigger = findMatchingLeadTrigger(c.text, jobUserId);
+                    if (customTrigger) {
+                      incrementLeadMagnetTrigger(customTrigger.id);
+                      const replyMsg = customTrigger.public_reply_template || `⚡ Sent! Check your Direct Messages for ${customTrigger.resource_name}!`;
+                      await replyToInstagramComment(c.id, replyMsg, decryptSecret(account.access_token));
+                      db.prepare(`
+                        UPDATE comments_inbox 
+                        SET reply_status = 'replied', reply_text = ?, automated_dm_sent = 1, dm_keyword_triggered = ?
+                        WHERE ig_comment_id = ? AND user_id = ?
+                      `).run(replyMsg, customTrigger.keyword, c.id, jobUserId);
+                      continue;
+                    }
+
+                    // Check for universal auto-responder trigger keywords
                     const upperText = c.text.toUpperCase();
                     const LEAD_KEYWORDS = [
                       'STORY', 'DOC', 'FILE', 'ARCHIVE', 'MAP', 'CASE', 'SECRET', 'PART2', 'MORE',
@@ -494,13 +523,18 @@ export function startJobWorker() {
 
                     if (matchedLeadKeyword) {
                       const persona = getActivePersona();
-                      const handle = persona.handle || '@theuntoldarch';
-                      const replyVariants = [
-                        `📜 Just sent the full declassified dossier to your DMs! Check message requests. Follow ${handle} for daily untold world mysteries!`,
-                        `📁 Sent the complete case file + satellite map to your DMs! Make sure to follow ${handle} so you never miss a new investigation!`,
-                        `🕵️ The full archive breakdown is in your DMs! Follow ${handle} for tomorrow's crazy real-world mystery!`,
-                        `✨ Dossier delivered to your message requests! Follow ${handle} for more stories they never taught in school!`
-                      ];
+                      const handle = persona.handle || '@creator';
+                      const isDocNiche = /untold|archive|mystery|history|classified|declassified|unexplained/i.test(`${persona.brand} ${persona.niche}`);
+                      const replyVariants = isDocNiche
+                        ? [
+                            `📜 Just sent the full declassified dossier to your DMs! Check message requests. Follow ${handle} for daily untold world mysteries!`,
+                            `📁 Sent the complete case file + satellite map to your DMs! Make sure to follow ${handle} so you never miss a new investigation!`,
+                            `🕵️ The full archive breakdown is in your DMs! Follow ${handle} for tomorrow's crazy real-world mystery!`
+                          ]
+                        : [
+                            `⚡ Just sent the full breakdown to your DMs! Follow ${handle} for more insights on ${persona.niche}!`,
+                            `📩 Sent the details over to your message requests! Follow ${handle} so you don't miss tomorrow's drop!`
+                          ];
                       const replyMessage = replyVariants[Math.floor(Math.random() * replyVariants.length)];
 
                       await replyToInstagramComment(c.id, replyMessage, decryptSecret(account.access_token));
@@ -508,8 +542,8 @@ export function startJobWorker() {
                       db.prepare(`
                         UPDATE comments_inbox 
                         SET reply_status = 'replied', reply_text = ?, automated_dm_sent = 1, dm_keyword_triggered = ?
-                        WHERE ig_comment_id = ?
-                      `).run(replyMessage, matchedLeadKeyword, c.id);
+                        WHERE ig_comment_id = ? AND user_id = ?
+                      `).run(replyMessage, matchedLeadKeyword, c.id, jobUserId);
 
                       console.log(`[Growth Engine] ✅ Auto-replied to comment from ${c.username} with trigger '${matchedLeadKeyword}': "${replyMessage}"`);
                     }
@@ -520,7 +554,7 @@ export function startJobWorker() {
             }
 
             case 'ANALYTICS_STRATEGY_FEEDBACK': {
-              computeStrategyFeedback();
+              computeStrategyFeedback(jobUserId);
               break;
             }
 
@@ -532,6 +566,7 @@ export function startJobWorker() {
             default:
               console.info(`[Background Job Worker] Completed generic job: ${job.job_type}`);
           }
+          });
         } catch (err: any) {
           success = false;
           errorMessage = err?.message || String(err);
@@ -559,14 +594,20 @@ export function startJobWorker() {
       // Periodic check: reset agent daily limits at midnight
       checkDailyReset();
 
-      // Auto-schedule continuous swarm interaction cycles every 20 minutes
-      const pendingSwarmJob = db.prepare(`
-        SELECT id FROM background_jobs 
-        WHERE job_type = 'EXECUTE_SWARM_CYCLE' AND status IN ('pending', 'processing')
-      `).get();
+      // Auto-schedule continuous swarm interaction cycles every 20 minutes per active user workspace
+      const activeSwarmUsers = db.prepare(`
+        SELECT DISTINCT user_id FROM interaction_agents WHERE status = 'active'
+      `).all() as any[];
+      for (const row of activeSwarmUsers) {
+        const swarmUserId = row.user_id || DEFAULT_OWNER_USER_ID;
+        const pendingSwarmJob = db.prepare(`
+          SELECT id FROM background_jobs 
+          WHERE user_id = ? AND job_type = 'EXECUTE_SWARM_CYCLE' AND status IN ('pending', 'processing')
+        `).get(swarmUserId);
 
-      if (!pendingSwarmJob) {
-        enqueueJob('EXECUTE_SWARM_CYCLE', {}, new Date(Date.now() + 20 * 60000));
+        if (!pendingSwarmJob) {
+          enqueueJob('EXECUTE_SWARM_CYCLE', { userId: swarmUserId }, new Date(Date.now() + 20 * 60000));
+        }
       }
     } catch (workerErr) {
       console.warn('[Background Job Worker] Error polling queue:', workerErr);
