@@ -212,7 +212,8 @@ export async function composeReel(input: ReelComposition): Promise<{ outputPath:
           assPath = await generateKineticAssSubtitles(timedNarrations, {
             accentHex: accentHex,
             wordsPerGroup: 3,
-            marginV: 840
+            fontSize: 78,
+            marginV: 620
           });
           console.info(`[Reel Composer] ✅ Kinetic ASS subtitles synthesized: ${assPath}`);
         } catch (err: any) {
@@ -261,9 +262,9 @@ export async function composeReel(input: ReelComposition): Promise<{ outputPath:
       }
     }
 
-    // 5. Studio-Grade HyperFrames Composition Engine (optimized for short clips <= 25s)
+    // 5. Studio-Grade HyperFrames Composition Engine (opt-in via ENABLE_HYPERFRAMES=1; native FFmpeg handles 30fps compositing reliably)
     const outputPath = input.outputPath || path.join(COMPOSER_DIR, `${input.reelId}-${Date.now()}.mp4`);
-    const skipHyperframes = totalDuration > 90 || process.env.SKIP_HYPERFRAMES === '1';
+    const skipHyperframes = totalDuration > 90 || process.env.ENABLE_HYPERFRAMES !== '1';
 
     if (!skipHyperframes) {
       try {

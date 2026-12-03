@@ -153,8 +153,8 @@ export const GENERAL_ATMOSPHERIC_FALLBACKS = [
 
 export const DARK_ARCHIVE_FALLBACK_QUERIES = GENERAL_ATMOSPHERIC_FALLBACKS;
 
-// Strict negative filter regex against modern civilian domestic / lifestyle footage
-export const BANNED_STOCK_TAGS = /sofa|couch|bedroom|living[-_]?room|student|homework|school|classroom|studying?|laptop|casual|girl[-_]?reading|woman[-_]?reading|boy[-_]?reading|man[-_]?reading|kid|child|teen|teenager|cute|domestic|home[-_]?interior|coffee[-_]?cup|office[-_]?meeting|corporate|handshake|fitness|workout|gym|dancing|smile|smiling|family|fashion[-_]?model|clothing[-_]?store|shopping/i;
+// Strict negative filter regex against modern civilian domestic / lifestyle / mismatched urban skyline footage
+export const BANNED_STOCK_TAGS = /sofa|couch|bedroom|living[-_]?room|student|homework|school|classroom|studying?|laptop|casual|girl[-_]?reading|woman[-_]?reading|boy[-_]?reading|man[-_]?reading|kid|child|teen|teenager|cute|domestic|home[-_]?interior|coffee[-_]?cup|office[-_]?meeting|corporate|handshake|fitness|workout|gym|dancing|smile|smiling|family|fashion[-_]?model|clothing[-_]?store|shopping|basketball|hoop|soccer|football|tennis|halloween|costume|selfie|party|wedding|bride|groom|bikini|beach[-_]?resort|dubai|skyscraper|skyscrapers|downtown|moscow[-_]?city|emirates|traffic[-_]?jam|catwalk/i;
 
 /**
  * Returns concrete physical visual search queries matched to a topic's historical archetype.
@@ -190,23 +190,54 @@ export function extractSearchTerms(
   const speechText = String(voiceScript || '').toLowerCase();
   const topicText = String(topic || '').toLowerCase();
   const rawText = String(rawQuery || '').toLowerCase();
-  const combined = `${speechText} ${topicText} ${rawText}`;
+  const combined = `${rawText} ${speechText} ${topicText}`;
 
-  // 1. Explicit contextual terms from LLM/scene metadata (cleaned of abstract words)
+  const TITLE_TRAP_WORDS = new Set([
+    'city', 'cities', 'town', 'deep', 'depths', 'floors', 'eight', 'buried',
+    'infinite', 'forbidden', 'secrets', 'secret', 'mystery', 'mysteries',
+    'untold', 'story', 'hidden', 'beneath', 'under', 'earth', 'world', 'global',
+    'years', 'ancient', 'lost', 'unknown', 'void', 'night', 'almost', 'ended',
+    ...Array.from(BANNED_ABSTRACT_TERMS)
+  ]);
+
+  // 1. Prioritize the cut's own concise physical visual query FIRST (NOT the reel title!)
+  if (rawText.trim().length >= 3) {
+    const cleanRawWords = rawText
+      .replace(/[^\w\s-]/g, ' ')
+      .split(/\s+/)
+      .filter(w => w.length >= 3 && !TITLE_TRAP_WORDS.has(w));
+    if (cleanRawWords.length >= 1) {
+      terms.push(cleanRawWords.slice(0, 3).join(' '));
+    }
+  }
+
+  // 2. Match historical documentary archetypes BEFORE generic text queries
+  // (Prevents queries like "underground city" from downloading Dubai skyscrapers!)
+  for (const arch of Object.values(THEMATIC_ARCHETYPE_QUERIES)) {
+    if (arch.regex.test(combined)) {
+      const qList = arch.queries;
+      const startIdx = (sceneIndex * 2 + Math.floor(Math.random() * qList.length)) % qList.length;
+      for (let i = 0; i < 3; i++) {
+        terms.push(qList[(startIdx + i) % qList.length]);
+      }
+    }
+  }
+
+  // 3. Explicit contextual custom terms (strictly filtered of title-trap words & abstract terms)
   if (Array.isArray(customTerms)) {
     for (const ct of customTerms) {
       if (ct && ct.trim().length >= 3) {
         const cleanCt = ct.trim().toLowerCase().replace(/[^\w\s-]/g, ' ');
-        const words = cleanCt.split(/\s+/).filter(w => !BANNED_ABSTRACT_TERMS.has(w));
-        const filteredTerm = words.join(' ').trim();
-        if (filteredTerm.length >= 3) {
+        const words = cleanCt.split(/\s+/).filter(w => w.length >= 3 && !TITLE_TRAP_WORDS.has(w));
+        const filteredTerm = words.slice(0, 3).join(' ').trim();
+        if (filteredTerm.length >= 4) {
           terms.push(filteredTerm);
         }
       }
     }
   }
 
-  // 2. Concrete noun extraction from speech & query
+  // 4. Concrete noun extraction from speech & query
   const stopWords = new Set([
     'the', 'this', 'that', 'with', 'from', 'have', 'will', 'your', 'about', 'what', 'when',
     'where', 'into', 'over', 'under', 'between', 'during', 'official', 'record', 'records',
@@ -225,7 +256,7 @@ export function extractSearchTerms(
     'office', 'meeting', 'class', 'classroom', 'exploit', 'shared', 'trust',
     'officials', 'cover', 'coverup', 'institutional', 'negligence', 'theory',
     'without', 'tripping', 'alarms', 'priceless', 'volumes', 'vanished',
-    ...Array.from(BANNED_ABSTRACT_TERMS)
+    ...Array.from(TITLE_TRAP_WORDS)
   ]);
 
   const cleanSpeechWords = speechText.replace(/[^a-z0-9\s]/g, ' ')
@@ -239,18 +270,7 @@ export function extractSearchTerms(
     terms.push(`${cleanSpeechWords[1]} ${cleanSpeechWords[2]}`);
   }
 
-  // 3. Match topic archetypes
-  for (const arch of Object.values(THEMATIC_ARCHETYPE_QUERIES)) {
-    if (arch.regex.test(combined)) {
-      const qList = arch.queries;
-      const startIdx = (sceneIndex * 2 + Math.floor(Math.random() * qList.length)) % qList.length;
-      for (let i = 0; i < 3; i++) {
-        terms.push(qList[(startIdx + i) % qList.length]);
-      }
-    }
-  }
-
-  // 4. Dynamic Atmospheric Fallbacks (NEVER a single static query!)
+  // 5. Dynamic Atmospheric Fallbacks (NEVER a single static query!)
   const poolLen = GENERAL_ATMOSPHERIC_FALLBACKS.length;
   const randOffset = (sceneIndex * 5 + Math.floor(Math.random() * poolLen)) % poolLen;
   terms.push(GENERAL_ATMOSPHERIC_FALLBACKS[randOffset]);
@@ -289,12 +309,16 @@ async function fetchPixabayVideo(
       const hits: any[] = data?.hits || [];
       if (!hits.length) continue;
 
-      // Filter out green-screen, animations, and recently used clips
+      // Filter out green-screen, animations, modern skyline/urban tourism mismatches, and recently used clips
+      const isUrbanNiche = /blackout|subway|manhattan|street|cityscape/i.test(`${q} ${options?.topic || ''}`);
       const validHits = hits.filter(h => {
         const tags = String(h?.tags || '').toLowerCase();
         if (/green screen|chroma key|3d model|animation render/i.test(tags)) return false;
-        // Strictly filter out domestic, casual, modern civilian lifestyle stock footage
+        // Strictly filter out domestic, casual, sports, and skyline stock footage
         if (BANNED_STOCK_TAGS.test(tags)) return false;
+        if (!isUrbanNiche && /\b(urban|cityscape|metropolitan|apartment|sidewalk|cafe|sunset\s+city|highrise|towers)\b/i.test(tags)) {
+          return false;
+        }
         const vidUrl = h?.videos?.medium?.url || h?.videos?.large?.url || h?.videos?.small?.url;
         if (!vidUrl) return false;
         if (options?.usedUrls?.has(vidUrl)) return false;

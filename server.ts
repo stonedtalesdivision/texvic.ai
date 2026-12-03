@@ -3851,7 +3851,7 @@ Rules:
 4. Return ONLY the raw comment string directly.`;
 
         const res = await ai.models.generateContent({
-          model: 'gemini-3.8-flash',
+          model: 'gemini-3-flash-preview',
           contents: ctaPrompt,
           config: { temperature: 0.7 }
         });
@@ -5947,14 +5947,25 @@ function contentSimilarity(a: unknown, b: unknown): number {
 const GENERIC_NICHE_STOPWORDS = new Set([
   'documented', 'archival', 'archive', 'archives', 'anomaly', 'anomalies',
   'record', 'records', 'declassified', 'classified', 'secret', 'secrets',
-  'history', 'historical', 'investigation', 'incident', 'evidence',
-  'project', 'operation', 'world', 'modern', 'behind',
-  'untold', 'official', 'primary', 'timeline', 'report', 'reports',
-  'discovery', 'discoveries', 'story', 'mystery', 'mysteries', 'file', 'files',
+  'history', 'historical', 'investigation', 'investigative', 'incident', 'evidence',
+  'project', 'operation', 'world', 'modern', 'behind', 'story', 'stories',
+  'untold', 'official', 'officials', 'primary', 'timeline', 'report', 'reports',
+  'discovery', 'discoveries', 'mystery', 'mysteries', 'file', 'files',
   'bunker', 'ancient', 'years', 'ground', 'field', 'place', 'places',
   'about', 'after', 'again', 'against', 'these', 'those', 'where', 'which',
-  'there', 'their', 'under', 'between', 'through', 'during', 'before'
+  'there', 'their', 'under', 'between', 'through', 'during', 'before',
+  'hidden', 'beneath', 'underground', 'subterranean', 'meters', 'inside', 'stone',
+  'deepest', 'massive', 'sealed', 'never', 'government', 'border', 'military',
+  'forces', 'engineers', 'scientists', 'workers', 'discovered', 'built', 'created',
+  'century', 'global', 'human', 'people', 'million', 'thousand', 'hundred',
+  'system', 'network', 'structure', 'complex', 'facility', 'chamber', 'tunnel',
+  'water', 'ocean', 'earth', 'island', 'mountain', 'depths', 'floors', 'buried',
+  'infinite', 'forbidden', 'unexplained', 'forgotten', 'unknown', 'lost',
+  'crash', 'flight', 'heist', 'vault', 'rescue', 'disaster', 'event', 'crisis'
 ]);
+
+// High-distinctiveness single-word entities/places where a single shared token proves topic overlap
+const DISTINCTIVE_PROPER_NOUN_MIN_LEN = 6;
 
 function isTopicDuplicate(a: unknown, b: unknown): boolean {
   const normA = normalizeContentText(a);
@@ -5967,12 +5978,11 @@ function isTopicDuplicate(a: unknown, b: unknown): boolean {
     return true;
   }
 
-  // 2. High Jaccard similarity (0.60 catches real paraphrased/duplicate titles without false positives on shared niche vocabulary)
+  // 2. High Jaccard similarity (0.55 catches paraphrased titles without false positives)
   const sim = contentSimilarity(a, b);
-  if (sim >= 0.60) return true;
+  if (sim >= 0.55) return true;
 
-  // 3. Significant entity overlap: shared distinct subject-specific nouns/entities (len >= 5 or digits)
-  // MUST exclude generic niche/documentary terms so two unrelated stories don't trigger false positives
+  // 3. Shared distinct subject tokens (excluding generic documentary/niche words)
   const setA = contentWordSet(a);
   const setB = contentWordSet(b);
   const sharedDistinct: string[] = [];
@@ -5982,6 +5992,15 @@ function isTopicDuplicate(a: unknown, b: unknown): boolean {
     }
   }
   if (sharedDistinct.length >= 2) return true;
+
+  // 4. Single rare entity noun match (e.g. "derinkuyu", "baalbek", "antikythera", "voynich", "svalbard", "tunguska")
+  // Note: ignore plain 4-digit years alone unless paired with another word
+  if (sharedDistinct.length === 1) {
+    const token = sharedDistinct[0];
+    if (token.length >= DISTINCTIVE_PROPER_NOUN_MIN_LEN && !/^\d+$/.test(token)) {
+      return true;
+    }
+  }
 
   return false;
 }
@@ -6274,6 +6293,78 @@ const CURATED_ARCHIVE_FALLBACKS = [
       'At 90 feet, excavators triggered a concealed 500-foot flood tunnel connected to the ocean that flooded the shaft with seawater.',
       'Core drills have brought up gold chains, parchment fragments, and Spanish coins, but the main vault remains unreached.'
     ]
+  },
+  {
+    topic: 'The 1911 Theft of the Mona Lisa from the Louvre Museum',
+    hook: 'In 1911, an Italian handyman walked out of the Louvre with Leonardo da Vinci\'s Mona Lisa hidden under his white smock—and nobody noticed it was missing for 28 hours.',
+    facts: [
+      'Vincenzo Peruggia hid in a supply closet overnight inside the Louvre in Paris, unhooked the painting, and simply walked out the next morning.',
+      'French police even briefly arrested poet Guillaume Apollinaire and questioned Pablo Picasso during the manhunt.',
+      'The painting remained hidden in a false-bottom trunk for two years until Peruggia tried to sell it to an art dealer in Florence.'
+    ]
+  },
+  {
+    topic: 'Nan Madol: The Floating Basalt Megalithic City of Micronesia',
+    hook: 'Built atop a coral reef in the middle of the Pacific Ocean, Nan Madol consists of nearly 100 artificial islets constructed from 750,000 tons of interlocking volcanic basalt logs.',
+    facts: [
+      'Individual basalt columns weigh up to 50 metric tons yet were transported across ocean lagoons without iron tools or pulleys.',
+      'Radiocarbon dating places initial megalithic construction around 1180 CE by the Saudeleur Dynasty on Pohnpei.',
+      'Archaeologists still debate how ancient engineers quarried and stacked multi-ton hexagonal logs across deep water.'
+    ]
+  },
+  {
+    topic: 'The Dancing Plague of 1518 in Strasbourg, France',
+    hook: 'In July 1518, a woman stepped into a Strasbourg street and began dancing nonstop—within a month, 400 citizens joined her in an uncontrollable trance until dozens collapsed dead.',
+    facts: [
+      'Municipal chronicles record Frau Troffea dancing continuously until her feet bled before scores of townsfolk succumbed to the same mania.',
+      'City magistrates initially built a wooden guildhall stage and hired musicians hoping the afflicted would dance themselves to recovery.',
+      'Medical historians attribute the mass hysteria to extreme famine-induced ergot poisoning or acute stress-induced psychogenic illness.'
+    ]
+  },
+  {
+    topic: 'Yonaguni Monument: The Submerged Stepped Terraces Off Japan',
+    hook: 'In 1986, a diver off Japan\'s Yonaguni Island discovered a massive submerged stepped pyramid with crisp 90-degree stone terraces 25 meters (82 feet) beneath the Pacific.',
+    facts: [
+      'The sandstone complex stretches 150 meters long and 40 meters wide with flat platforms, drainage-like channels, and twin pillars.',
+      'Geologists note sandstone naturally fractures along rectilinear bedding planes, while some archaeologists argue ancient hands modified its sharp edges.',
+      'If carved above sea level before submergence, the terraces would date back over 10,000 years to the end of the last Ice Age.'
+    ]
+  },
+  {
+    topic: 'Roopkund Skeleton Lake: 800 Human Skeletons at 5,029 Meters in the Himalayas',
+    hook: 'At 5,029 meters (16,500 feet) high in the Indian Himalayas lies a frozen glacial lake surrounded by the bones of 800 people who died in sudden catastrophic events centuries apart.',
+    facts: [
+      'First documented by a British forest ranger in 1942, the skeletal remains preserved flesh, hair, and wooden artifacts in the freezing altitude.',
+      'Forensic skull fractures match unshielded blunt impacts from above—consistent with giant cricket-ball-sized hailstorms caught in an open valley.',
+      'A 2019 Nature Communications DNA study revealed two completely unrelated groups died there 1,000 years apart, including people from the eastern Mediterranean.'
+    ]
+  },
+  {
+    topic: 'The 1940 Lascaux Cave Discovery: 17,000-Year-Old Gallery Sealed Beneath France',
+    hook: 'In 1940, four French teenagers followed their dog down a collapsed foxhole and dropped into a pitch-black cavern covered in 600 luminous Ice Age paintings.',
+    facts: [
+      'Mineral pigments of iron oxide, manganese, and charcoal were blown onto the limestone ceiling through hollow bone tubes 17,000 years ago.',
+      'Carbon-14 testing revealed prehistoric artists built wooden scaffolding inside the dark chambers lit by animal-fat stone lamps.',
+      'After tourist carbon dioxide threatened the paintings with mold, France permanently sealed the original cave in 1963.'
+    ]
+  },
+  {
+    topic: 'The 1987 Goiânia Radiological Incident in Brazil',
+    hook: 'Two scrappers broke open a cylinder salvaged from an abandoned radiotherapy clinic in Brazil, unveiling a glowing blue powder they shared with neighbors and children.',
+    facts: [
+      'The canister contained 93 grams of highly radioactive cesium-137 chloride salt from an abandoned medical teletherapy unit.',
+      'Fascinated by the eerie blue Cherenkov-like glow in the dark, family members rubbed the powder onto their skin like carnival glitter.',
+      'Authorities screened over 112,000 residents and quarantined entire city blocks in one of history\'s worst civilian radiological disasters.'
+    ]
+  },
+  {
+    topic: 'The 1976 Operation Paul Bunyan: 813 Troops Sent to Cut One Tree in Korea',
+    hook: 'After North Korean soldiers killed two officers pruning a tree in the DMZ, the coalition responded three days later with 813 troops, 27 helicopters, B-52 bombers, and an aircraft carrier—just to saw down one poplar tree.',
+    facts: [
+      'The 100-foot poplar tree blocked line-of-sight between United Nations Command checkpoints in the Joint Security Area at Panmunjom.',
+      'During Operation Paul Bunyan on August 21, 1976, 16 armored engineers armed with chainsaws cut the trunk in 42 minutes under overwhelming aerial cover.',
+      'Rather than trigger full-scale war, opposing forces watched in stunned silence while the tree stump was left standing for years.'
+    ]
   }
 ];
 
@@ -6290,25 +6381,20 @@ function getAllHistoricalTopics(limit = 1000): string[] {
   };
 
   try {
-    // 1. All topic_researched and idea_hook from autonomous_logs
+    // 1. Track concise topic_researched strings from autonomous_logs (skip raw 40-word idea_hook prose that causes false matches)
     const logRows = db.prepare(
-      'SELECT topic_researched, idea_hook FROM autonomous_logs ORDER BY timestamp DESC LIMIT ?'
+      'SELECT topic_researched FROM autonomous_logs WHERE topic_researched IS NOT NULL ORDER BY timestamp DESC LIMIT ?'
     ).all(limit) as any[];
     for (const r of logRows) {
       if (r.topic_researched) add(r.topic_researched);
-      if (r.idea_hook) add(r.idea_hook);
     }
 
-    // 2. All titles and captions from reels
+    // 2. All titles from reels (actual reel headlines)
     const reelRows = db.prepare(
-      'SELECT title, caption FROM reels ORDER BY created_at DESC LIMIT ?'
+      'SELECT title FROM reels WHERE status != \'video_failed\' ORDER BY created_at DESC LIMIT ?'
     ).all(limit) as any[];
     for (const r of reelRows) {
       if (r.title) add(r.title);
-      if (r.caption) {
-        const firstLine = r.caption.split('\n')[0].replace(/^The documented story behind\s*/i, '').trim();
-        if (firstLine) add(firstLine);
-      }
     }
 
     // 3. All titles from posts (carousels)
@@ -6326,16 +6412,16 @@ function getAllHistoricalTopics(limit = 1000): string[] {
 }
 
 function getCuratedArchivalFallback(recentTopics: string[], activeVertical?: ContentVertical) {
-  // Filter for candidate items that do NOT match any recent historical topic
-  const nonDuplicates = CURATED_ARCHIVE_FALLBACKS.filter(item => 
-    !recentTopics.some(t => isTopicDuplicate(item.topic, t) || isTopicDuplicate(item.hook, t))
+  // Filter ONLY against topic titles (never against full prose hooks!)
+  const nonDuplicates = CURATED_ARCHIVE_FALLBACKS.filter(item =>
+    !recentTopics.some(t => isTopicDuplicate(item.topic, t))
   );
 
   if (nonDuplicates.length > 0) {
     if (activeVertical) {
-      const verticalMatches = nonDuplicates.filter(item => 
+      const verticalMatches = nonDuplicates.filter(item =>
         activeVertical.pillars.some(p => isTopicDuplicate(item.topic, p)) ||
-        contentSimilarity(item.topic, activeVertical.niche) >= 0.20
+        contentSimilarity(item.topic, activeVertical.niche) >= 0.15
       );
       if (verticalMatches.length > 0) {
         return verticalMatches[Math.floor(Math.random() * verticalMatches.length)];
@@ -6344,41 +6430,28 @@ function getCuratedArchivalFallback(recentTopics: string[], activeVertical?: Con
     return nonDuplicates[Math.floor(Math.random() * nonDuplicates.length)];
   }
 
-  // If ALL static catalog items are already in history, dynamically synthesize a unique archival dossier
-  // Try multiple random pillar candidates and pick the first non-duplicate
-  const timestamp = Date.now();
-  const availablePillars = activeVertical?.pillars && activeVertical.pillars.length > 0
-    ? activeVertical.pillars
-    : ['Documented Historical Discoveries', 'Cold War Infrastructure', 'Classified Operations', 'Earth Mysteries', 'Lost Civilizations'];
-
-  for (let attempt = 0; attempt < availablePillars.length * 2; attempt++) {
-    const rawPillar = availablePillars[Math.floor(Math.random() * availablePillars.length)];
+  // If all curated items are in history, pick any non-duplicate pillar across ALL verticals (shuffled!)
+  const allPillars = CONTENT_VERTICALS.flatMap(v => v.pillars).sort(() => Math.random() - 0.5);
+  for (const rawPillar of allPillars) {
     const cleanPillarTitle = rawPillar.split(':')[0].trim();
-    const candidateTopic = `${cleanPillarTitle}: Declassified Archive Record ${timestamp.toString().slice(-5)}`;
-    if (!recentTopics.some(t => isTopicDuplicate(candidateTopic, t))) {
+    if (!recentTopics.some(t => isTopicDuplicate(cleanPillarTitle, t))) {
       return {
         topic: cleanPillarTitle,
-        hook: `Declassified government records and verified archival logs confirm an unusual physical anomaly within ${cleanPillarTitle}.`,
+        hook: `Documented evidence from ${cleanPillarTitle} reveals physical details that defy standard explanations.`,
         facts: [
-          `Recorded in contemporaneous historical dispatches and official records.`,
-          `Validated across multi-agency post-incident reviews and museum preservation files.`,
-          `The operational timeline was declassified under public transparency directives.`
+          `Primary records and physical surveys document ${cleanPillarTitle}.`,
+          `Independent expeditions verified structural and historical details across primary archives.`,
+          `Key aspects of the site and its original engineering remain actively researched today.`
         ]
       };
     }
   }
-  // Ultimate fallback
-  const rawPillar = availablePillars[0] || 'Documented Historical Discoveries';
-  const cleanPillarTitle = rawPillar.split(':')[0].trim();
-  return {
-    topic: cleanPillarTitle,
-    hook: `Declassified government records and verified archival logs confirm an unusual physical anomaly within ${cleanPillarTitle}.`,
-    facts: [
-      `Recorded in contemporaneous historical dispatches and official records.`,
-      `Validated across multi-agency post-incident reviews and museum preservation files.`,
-      `The operational timeline was declassified under public transparency directives.`
-    ]
-  };
+
+  // Ultimate non-repeating fallback: pick a random item from the expanded catalog excluding the last 10 topics
+  const lastTen = recentTopics.slice(0, 10);
+  const leastRecent = CURATED_ARCHIVE_FALLBACKS.filter(item => !lastTen.some(t => isTopicDuplicate(item.topic, t)));
+  const pool = leastRecent.length > 0 ? leastRecent : CURATED_ARCHIVE_FALLBACKS;
+  return pool[Math.floor(Math.random() * pool.length)];
 }
 
 const GENERIC_HOOK_PATTERNS = [
@@ -6395,19 +6468,19 @@ function autonomousIdeaQualityIssue(topicInfo: { topic: string; ideaHook: string
   const topic = String(topicInfo.topic || '').trim();
   const hook = String(topicInfo.ideaHook || '').trim();
   if (topic.length < 10) return 'topic is too vague or short';
-  if (hook.length < 6 || hook.length > 250) return 'hook length is invalid';
+  if (hook.length < 6 || hook.length > 260) return 'hook length is invalid';
   if (GENERIC_HOOK_PATTERNS.some(pattern => pattern.test(hook))) return 'hook uses a generic or overused AI pattern';
 
   const topicWords = contentWordSet(topic);
   const hookWords = contentWordSet(hook);
   const sharedWords = [...topicWords].filter(word => hookWords.has(word));
-  const sharedSpecificWords = sharedWords.filter(word => /\d/.test(word) || word.length >= 5);
-  if (sharedWords.length < 1 && sharedSpecificWords.length < 1) {
+  if (sharedWords.length < 1) {
     return 'hook does not contain enough specific subject language from the researched topic';
   }
 
-  // Deduplication check: Reject if candidate is a duplicate of ANY historical topic
-  const duplicateMatch = recentTopics.find(previous => isTopicDuplicate(topic, previous) || isTopicDuplicate(hook, previous));
+  // Deduplication check: Only check the SUBJECT TITLE (`topic`) against historical subject titles,
+  // NOT full 40-word prose hooks (which falsely match unrelated stories via common words).
+  const duplicateMatch = recentTopics.find(previous => isTopicDuplicate(topic, previous));
   if (duplicateMatch) {
     return `topic duplicates a previous topic: "${duplicateMatch.slice(0, 80)}"`;
   }
@@ -6493,7 +6566,8 @@ async function generateAutonomousReelWithStrategy(
   };
 
   const curatedPkg = await constructDocumentaryReelPackage(dossier, strategy, activeVertical);
-  const calibratedDuration = Math.max(30, Math.round(curatedPkg.scenes.reduce((sum, s) => sum + (s.durationSeconds || 8), 0)));
+  const rawDurSum = curatedPkg.scenes.reduce((sum, s) => sum + (s.durationSeconds || 6.5), 0);
+  const calibratedDuration = Math.max(20, Math.round(rawDurSum));
 
   return {
     id: `reel-auto-${Date.now()}`,
@@ -6957,14 +7031,19 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
         continue;
       }
 
-      // Stage 4: Deduplication sanity check before persisting
-      const existingReels = db.prepare("SELECT id, title FROM reels WHERE status != 'video_failed'").all() as any[];
-      const duplicateReel = existingReels.find((r: any) => 
+      // Stage 4: Deduplication sanity check against BOTH reel titles AND researched log topics
+      const existingReels = db.prepare("SELECT id, title FROM reels WHERE status != 'video_failed' ORDER BY created_at DESC LIMIT 80").all() as any[];
+      const recentLogTopics = db.prepare("SELECT id, topic_researched FROM autonomous_logs WHERE topic_researched IS NOT NULL ORDER BY timestamp DESC LIMIT 50").all() as any[];
+      const duplicateReel = existingReels.find((r: any) =>
         isTopicDuplicate(r.title, candidateReel.title) || isTopicDuplicate(r.title, finalTopicInfo.topic)
       );
+      const duplicateLog = !duplicateReel && recentLogTopics.find((l: any) =>
+        isTopicDuplicate(l.topic_researched, finalTopicInfo.topic) || isTopicDuplicate(l.topic_researched, candidateReel.title)
+      );
 
-      if (duplicateReel) {
-        console.warn(`[Autonomous 24x7 Engine] ⚠️ Reel candidate "${candidateReel.title}" duplicates existing reel "${duplicateReel.title}" (${duplicateReel.id}). Retrying with fresh topic (attempt ${cycleAttempt}/4)...`);
+      if (duplicateReel || duplicateLog) {
+        const dupLabel = duplicateReel ? `reel "${duplicateReel.title}" (${duplicateReel.id})` : `recent topic "${duplicateLog.topic_researched}"`;
+        console.warn(`[Autonomous 24x7 Engine] ⚠️ Reel candidate "${candidateReel.title}" duplicates existing ${dupLabel}. Retrying with fresh topic (attempt ${cycleAttempt}/4)...`);
         recentTopics.push(candidateReel.title);
         recentTopics.push(finalTopicInfo.topic);
         const freshSubject = getCuratedArchivalFallback(recentTopics, activeVertical);
@@ -7078,12 +7157,13 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
         videoUrl = savedJob.output_url;
         rendered = true;
 
+        const actualDuration = Math.max(15, Math.round(validation?.duration || reel.duration || 25));
         db.prepare(`
           UPDATE reels
           SET status = CASE WHEN status = 'published' OR ig_media_id IS NOT NULL THEN 'published' ELSE 'video_ready' END,
               video_url = ?, duration = ?, scenes_json = ?, updated_at = ?
           WHERE id = ?
-        `).run(videoUrl, reel.duration, JSON.stringify(localAssets.scenes), new Date().toISOString(), reel.id);
+        `).run(videoUrl, actualDuration, JSON.stringify(localAssets.scenes), new Date().toISOString(), reel.id);
 
         db.prepare(`UPDATE autonomous_config SET current_stage = 'video_ready', updated_at = ? WHERE id = 'default_config'`).run(new Date().toISOString());
         console.log(`[Autonomous 24x7 Engine] Step 5/8: Video rendered and validated (${validation.width}x${validation.height}, ${validation.duration.toFixed(1)}s).`);
@@ -7203,8 +7283,8 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
       logId
     );
 
-    const intervalMinutes = Math.max(15, Number((db.prepare('SELECT interval_minutes FROM autonomous_config WHERE id = ?').get('default_config') as any)?.interval_minutes || 480));
-    const nextRun = new Date(Date.now() + intervalMinutes * 60000).toISOString();
+    const intervalMinutes = Math.max(15, Number((db.prepare('SELECT interval_minutes FROM autonomous_config WHERE id = ?').get('default_config') as any)?.interval_minutes || 720));
+    const nextRun = getPeakScheduledRunTime(intervalMinutes);
 
     db.prepare(`UPDATE autonomous_config SET last_run = ?, next_run = ?, current_stage = 'idle', updated_at = ? WHERE id = 'default_config'`)
       .run(publishedAt, nextRun, publishedAt);
@@ -7270,6 +7350,42 @@ async function runAutonomous24x7Cycle(): Promise<{ success: boolean; reel?: any;
   } finally {
     isCycleRunning = false;
   }
+}
+
+/**
+ * Computes the next optimal peak-engagement UTC posting slot to avoid dead midnight hours
+ * while honoring the user's configured posting cadence (`intervalMinutes`).
+ */
+function getPeakScheduledRunTime(intervalMinutes: number): string {
+  const now = Date.now();
+  if (intervalMinutes < 600) {
+    return new Date(now + intervalMinutes * 60000).toISOString();
+  }
+
+  // 1 reel/day (>= 1200 mins): peak daily slot at 12:00 UTC (5:30 PM IST / 7:00 AM EST / 12:00 PM UK)
+  // 2 reels/day (600..1199 mins): peak slots at 06:30 UTC (12:00 PM IST) and 12:30 UTC (6:00 PM IST)
+  const peakHoursUtc = intervalMinutes >= 1200
+    ? [{ h: 12, m: 0 }]
+    : [{ h: 6, m: 30 }, { h: 12, m: 30 }];
+
+  const minGapMs = intervalMinutes >= 1200 ? 14 * 3600 * 1000 : 4 * 3600 * 1000;
+  const candidates: number[] = [];
+
+  for (let dayOffset = 0; dayOffset <= 2; dayOffset++) {
+    for (const slot of peakHoursUtc) {
+      const d = new Date(now + dayOffset * 86400 * 1000);
+      d.setUTCHours(slot.h, slot.m, 0, 0);
+      const ts = d.getTime();
+      if (ts >= now + minGapMs) {
+        candidates.push(ts);
+      }
+    }
+  }
+
+  candidates.sort((a, b) => a - b);
+  return candidates.length > 0
+    ? new Date(candidates[0]).toISOString()
+    : new Date(now + intervalMinutes * 60000).toISOString();
 }
 
 // Background Daemon for 24x7 Autonomous Engine
@@ -7396,14 +7512,13 @@ function initAutonomousDaemon() {
       console.log(`[Autonomous 24x7 Daemon] 🔄 Startup self-healed ${healedReels.changes} interrupted rendering reel(s).`);
     }
 
-    // Reset overdue next_run if server was offline OR if no reel has been published in the last 6 hours
+    // Reset overdue next_run if server was offline past scheduled slot (never hijack valid future peak slots on restart)
     const cfg = db.prepare('SELECT enabled, next_run FROM autonomous_config WHERE id = ?').get('default_config') as any;
     const isOverdue = Boolean(cfg?.enabled && (!cfg.next_run || new Date(cfg.next_run).getTime() < Date.now() - 5 * 60 * 1000));
-    const recentPublished = db.prepare(`SELECT id FROM reels WHERE status = 'published' AND publish_timestamp > ? LIMIT 1`).get(new Date(Date.now() - 6 * 3600 * 1000).toISOString()) as any;
-    if (cfg?.enabled && (isOverdue || !recentPublished)) {
+    if (cfg?.enabled && isOverdue) {
       db.prepare(`UPDATE autonomous_config SET next_run = ?, current_stage = 'idle', updated_at = ? WHERE id = 'default_config'`)
         .run(new Date(Date.now() + 10000).toISOString(), new Date().toISOString());
-      console.log(`[Autonomous 24x7 Daemon] ⏰ Reset next_run to trigger in 10s (overdue=${isOverdue}, recentPublished=${Boolean(recentPublished)}).`);
+      console.log(`[Autonomous 24x7 Daemon] ⏰ Overdue slot detected on startup — scheduling next run in 10s.`);
     }
   } catch (healErr) {
     console.warn('[Autonomous 24x7 Daemon] Startup self-healing check warning:', healErr);
@@ -7590,7 +7705,7 @@ app.post("/api/autonomous/config", (req, res) => {
   const { intervalMinutes, targetNiche, formatPreference } = req.body;
 
   if (typeof intervalMinutes === "number" && intervalMinutes > 0) {
-    const nextRun = new Date(Date.now() + intervalMinutes * 60000).toISOString();
+    const nextRun = getPeakScheduledRunTime(intervalMinutes);
     db.prepare(`UPDATE autonomous_config SET interval_minutes = ?, next_run = ?, updated_at = ? WHERE id = 'default_config'`).run(intervalMinutes, nextRun, new Date().toISOString());
   }
 

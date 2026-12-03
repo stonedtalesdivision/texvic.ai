@@ -460,15 +460,27 @@ export async function conductDocumentaryResearch(
   const apiKey = process.env.GEMINI_API_KEY;
   const persona = getActivePersona();
   const brandName = persona.brand || 'The Untold Archive';
+  const conciseAvoidList = avoidTopics
+    .map(t => String(t || '').trim())
+    .filter(t => t.length >= 4 && t.length <= 120)
+    .slice(0, 45);
+  const regionalFocusPool = [
+    'East Asia or Southeast Asia (Japan, China, Korea, Indonesia, Cambodia, Vietnam)',
+    'Latin America & the Caribbean (Peru, Brazil, Mexico, Colombia, Chile)',
+    'Africa & the Mediterranean (Egypt, Ethiopia, Cameroon, Morocco, Greece, Italy)',
+    'Northern Europe, Eastern Europe & the Arctic (Norway, France, Germany, Poland, Siberia)',
+    'South Asia, Central Asia & Oceania (India, Turkey, Turkmenistan, Australia, Micronesia)'
+  ];
+  const assignedRegion = regionalFocusPool[Math.floor(Math.random() * regionalFocusPool.length)];
 
   const prompt = `You are the Lead Investigative Researcher for ${brandName} (@theuntoldarch).
 Focus Vertical: "${vertical.niche}" [${vertical.badge}].
 Vertical Description: ${vertical.description}.
-Seed Ideas / Pillars: ${vertical.pillars.join("; ")}.
+Geographic Spotlight for THIS story (pick an unexpected true case from here if possible): ${assignedRegion}.
 
 Select ONE specific, real-world, documented historical event, scientific discovery, forbidden geography, or documented operation.
 Do NOT repeat any of these recently covered subjects:
-${avoidTopics.length ? avoidTopics.map(t => `- ${t}`).join('\n') : '- none'}
+${conciseAvoidList.length ? conciseAvoidList.map(t => `- ${t}`).join('\n') : '- none'}
 
 GLOBAL AUDIENCE & WORLDWIDE RESEARCH MANDATES (CRITICAL):
 1. WORLDWIDE CONTINENTAL SCOPE (TARGETING THE ENTIRE GLOBAL INSTAGRAM AUDIENCE):
@@ -525,7 +537,7 @@ Return ONLY valid JSON matching this schema:
   "notes": "Brief editorial summary of why this subject is credible and has high universal global appeal."
 }`;
 
-  const researchModels = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
+  const researchModels = ['gemini-3-flash-preview', 'gemini-3.1-flash-lite', 'gemini-3.8-flash'];
 
   // 1. Try Gemini Live Web Search Grounding
   if (apiKey) {
@@ -539,7 +551,7 @@ Return ONLY valid JSON matching this schema:
             contents: `Search the live web thoroughly and return ONLY valid JSON matching this schema: ${prompt}`,
             config: {
               tools: [{ googleSearch: {} }],
-              temperature: 0.5
+              temperature: 0.7
             }
           });
           if (response?.text) break;
@@ -574,8 +586,9 @@ Vertical Description: ${vertical.description}.
 Pillars: ${vertical.pillars.join("; ")}.
 
 Select ONE completely unique, documented historical event, classified operation, mysterious infrastructure, or scientific anomaly.
+Geographic Focus for THIS story: ${assignedRegion}.
 ABSOLUTELY NEVER REPEAT ANY of these previously covered subjects:
-${avoidTopics.map(t => `- ${t}`).join('\n')}
+${conciseAvoidList.map(t => `- ${t}`).join('\n')}
 
 RESEARCH & FACT-CHECKING MANDATES (CRITICAL):
 1. THOROUGH FACTUAL RESEARCH: Choose an authentic real-world event with documented records (NARA, Smithsonian, declassified records, Nature/Science).
@@ -636,7 +649,7 @@ Return ONLY valid JSON matching this schema:
             contents: directPrompt,
             config: {
               responseMimeType: 'application/json',
-              temperature: 0.85
+              temperature: 0.9
             }
           });
           if (directResponse?.text) break;
@@ -2308,58 +2321,72 @@ export function generateDistinctReelHashtags(
 ): string[] {
   const brandTags = ['#theuntoldarchive', '#untoldhistory'];
 
-  // Extract topic-specific entities
+  const stopWords = new Set([
+    'this', 'that', 'with', 'from', 'have', 'will', 'case', 'file', 'mystery',
+    'incident', 'story', 'record', 'records', 'anomaly', 'untold', 'great',
+    'secret', 'secrets', 'hidden', 'beneath', 'under', 'deep', 'depths',
+    'infinite', 'forbidden', 'city', 'floors', 'eight', 'year', 'years',
+    'inside', 'operation', 'project', 'the', 'and', 'for', 'into', 'over'
+  ]);
+
+  // Extract clean, complete topic-specific nouns (NEVER slice words mid-character!)
   const topicWords = cleanSubject
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
-    .filter(w => w.length >= 4 && !/^(this|that|with|from|have|will|case|file|mystery|incident|story|record|records|anomaly|untold|great)$/i.test(w));
+    .filter(w => w.length >= 4 && !/^\d{1,4}$/.test(w) && !stopWords.has(w));
 
   const candidateTags: string[] = [];
 
-  // Subject compound tag (e.g. #sanxingdui, #rarebookrobbery, #derinkuyu)
-  const compoundTag = '#' + cleanSubject.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 24);
-  if (compoundTag.length >= 5) candidateTags.push(compoundTag);
+  // Only form a compound tag if it combines 1-2 short whole words within 20 chars (never sliced mid-word)
+  if (topicWords.length === 1) {
+    candidateTags.push(`#${topicWords[0]}`);
+  } else if (topicWords.length >= 2) {
+    const twoWord = `${topicWords[0]}${topicWords[1]}`;
+    if (twoWord.length <= 20) {
+      candidateTags.push(`#${twoWord}`);
+    } else {
+      candidateTags.push(`#${topicWords[0]}`);
+    }
+  }
 
-  // Individual topic nouns
-  for (const tw of topicWords) {
+  // Individual distinctive topic nouns (max 2)
+  for (const tw of topicWords.slice(0, 2)) {
     candidateTags.push(`#${tw}`);
   }
 
-  // Topic category from dossier
+  // Topic category mid-tier search tags (real high-intent Instagram discovery pools)
   const combinedContext = `${cleanSubject} ${dossier.subject || ''} ${dossier.centralPremise || ''}`.toLowerCase();
   if (/archaeolog|ruin|ancient|bronze|tomb|pyramid|civilization|excavat/i.test(combinedContext)) {
-    candidateTags.push('#ancienthistory', '#archaeology', '#ancientmysteries');
-  } else if (/heist|robbery|theft|stolen|loot|burglar/i.test(combinedContext)) {
-    candidateTags.push('#truecrimehistory', '#historicalheist', '#unsolvedheist');
-  } else if (/vault|bank|gold|diamond/i.test(combinedContext)) {
-    candidateTags.push('#heistfiles', '#vaultheist', '#historicalmysteries');
-  } else if (/spy|cold war|cia|kgb|classified|covert|espionage/i.test(combinedContext)) {
-    candidateTags.push('#coldwarhistory', '#declassifiedfiles', '#espionage');
+    candidateTags.push('#ancienthistory', '#archaeology', '#ancientmysteries', '#lostcivilizations');
+  } else if (/heist|robbery|theft|stolen|loot|burglar|vault|diamond/i.test(combinedContext)) {
+    candidateTags.push('#truecrimehistory', '#historicalheist', '#unsolvedmysteries', '#historyfacts');
+  } else if (/spy|cold war|cia|kgb|classified|covert|espionage|soviet|military/i.test(combinedContext)) {
+    candidateTags.push('#coldwarhistory', '#declassified', '#historyuncovered', '#historicalfacts');
   } else if (/nuclear|atomic|radiation|bomb|reactor/i.test(combinedContext)) {
-    candidateTags.push('#atomicage', '#nuclearhistory', '#historicalfacts');
-  } else if (/catacomb|tunnel|underground|cave|bunker/i.test(combinedContext)) {
-    candidateTags.push('#undergroundhistory', '#forgottenplaces', '#subterranean');
-  } else if (/ocean|sea|submarine|shipwreck|abyss/i.test(combinedContext)) {
-    candidateTags.push('#shipwreck', '#maritimehistory', '#oceanmysteries');
+    candidateTags.push('#atomicage', '#nuclearhistory', '#historicalfacts', '#sciencehistory');
+  } else if (/catacomb|tunnel|underground|cave|bunker|subterranean/i.test(combinedContext)) {
+    candidateTags.push('#undergroundhistory', '#forgottenplaces', '#historicalmysteries');
+  } else if (/ocean|sea|submarine|shipwreck|abyss|antarctic|glacier|ice|borehole/i.test(combinedContext)) {
+    candidateTags.push('#earthmysteries', '#oceanmysteries', '#unsolvedmysteries');
   } else {
-    candidateTags.push('#historicalmysteries', '#archivalrecords');
+    candidateTags.push('#historicalmysteries', '#unsolvedmysteries', '#historyuncovered');
   }
 
-  // If AI provided hashtags, filter out generic repeats and include the best specific ones
+  // Validate AI hashtags: require complete alphabetic/numeric hashtags 4..22 chars, no generic spam
   if (Array.isArray(aiHashtags)) {
     for (const h of aiHashtags) {
-      const cleanH = String(h || '').trim().toLowerCase();
-      if (cleanH.startsWith('#') && cleanH.length >= 4) {
-        if (!/^(#theuntoldarchive|#untoldhistory|#declassified|#historicalmysteries|#archivalrecords)$/i.test(cleanH)) {
+      const cleanH = String(h || '').trim().toLowerCase().replace(/[^a-z0-9#]/g, '');
+      if (cleanH.startsWith('#') && cleanH.length >= 5 && cleanH.length <= 22) {
+        if (!/^(#theuntoldarchive|#untoldhistory|#reels|#viral|#fyp|#explore|#trending)$/i.test(cleanH)) {
           candidateTags.push(cleanH);
         }
       }
     }
   }
 
-  // Combine: exactly 3 topic-specific tags + 2 brand tags (5 tags max for Instagram 2026)
-  const uniqueTags = Array.from(new Set(candidateTags)).slice(0, 3);
+  // Combine: 3 clean topic-specific tags + 2 brand tags (5 tags max)
+  const uniqueTags = Array.from(new Set(candidateTags)).filter(t => !brandTags.includes(t)).slice(0, 3);
   return [...uniqueTags, ...brandTags];
 }
 
@@ -2468,8 +2495,7 @@ export function ensureChapterCuts(
 
   for (let c = 0; c < requiredCuts; c++) {
     const clause = visualBeats[c] || visualBeats[0] || cleanSubject;
-    // Cut 1 (0-3s) MUST be motion_video to stop the scroll; Cut 2 (3-6s) drops the real archival proof
-    const isArchivalProofBeat = (sceneIndex === 0 && c === 1) || (sceneIndex > 0 && c === 0 && sceneIndex % 2 === 1);
+    const isArchivalProofBeat = (c === 0) || aiCuts[c]?.type === 'archival_image';
     const cutType: VisualCutBeat['type'] = isArchivalProofBeat ? 'archival_image' : 'motion_video';
 
     let visualQuery = '';
@@ -2702,7 +2728,7 @@ Return ONLY valid JSON matching this schema:
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
   if (apiKey && apiKey.length >= 5) {
     const ai = new GoogleGenAI({ apiKey });
-    const modelsToTry = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
+    const modelsToTry = ['gemini-3-flash-preview', 'gemini-3.1-flash-lite', 'gemini-3.8-flash'];
 
     for (const model of modelsToTry) {
       try {

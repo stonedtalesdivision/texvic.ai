@@ -163,7 +163,7 @@ async function renderSceneMultiCut(
       let cutRendered = false;
       const isArchival = cut.type === 'archival_image' || (sceneIndex === 0 && c === 0);
 
-      // 1. Archival Image lookup
+      // 1. Archival Image lookup (Wikipedia / Wikimedia real historical photography)
       if (isArchival) {
         const archImg = path.join(GENERATED_DIR, `arch-${nonce}.jpg`);
         tempFilesToClean.push(archImg);
@@ -177,7 +177,7 @@ async function renderSceneMultiCut(
             fallbackTerms: [ctx?.cleanSubject, reel?.title, cut?.query].filter(Boolean) as string[],
             usedUrls: extraOpts?.usedVideoUrls,
             usedTitles: extraOpts?.usedArchivalTitles,
-            index: c,
+            index: sceneIndex * 3 + c,
             reelId: reel?.id
           });
 
@@ -185,8 +185,11 @@ async function renderSceneMultiCut(
             const aStats = await fs.stat(archResult.filePath);
             if (aStats.size > 20000) {
               await fs.copyFile(archResult.filePath, archImg);
+              const isHookFrame = (sceneIndex === 0 && c === 0);
               const cam = (sceneIndex + c) % 3;
-              const zoomFilter = cam === 0
+              const zoomFilter = isHookFrame
+                ? `scale=1200:2133:force_original_aspect_ratio=increase,crop=1200:2133,zoompan=z='min(1.06+0.004*on,1.28)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1920:fps=30`
+                : cam === 0
                 ? `scale=1200:2133:force_original_aspect_ratio=increase,crop=1200:2133,zoompan=z='min(1.04+0.003*on,1.22)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1920:fps=30`
                 : cam === 1
                 ? `scale=1200:2133:force_original_aspect_ratio=increase,crop=1200:2133,zoompan=z='max(1.22-0.003*on,1.04)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1920:fps=30`
@@ -213,17 +216,17 @@ async function renderSceneMultiCut(
         }
       }
 
-      // 2. Motion Video lookup (Pixabay / Pexels)
+      // 2. Motion Video lookup (Pixabay / Pexels) — use concrete cutQuery, NOT raw reel title!
       if (!cutRendered) {
         const vidPath = path.join(GENERATED_DIR, `vid-${nonce}.mp4`);
         tempFilesToClean.push(vidPath);
         try {
           const motionResult = await fetchBestMotionVideo(cutQuery, vidPath, {
             targetDuration: cutDuration,
-            sceneIndex: c,
+            sceneIndex: sceneIndex * 3 + c,
             topic: ctx?.cleanSubject || reel?.title,
             voiceScript: cut?.spokenClause || cutQuery,
-            customKeywords: [ctx?.cleanSubject, cut?.description, ...(reel?.niche ? [reel.niche] : [])].filter(Boolean),
+            customKeywords: [cut?.query].filter(Boolean),
             usedUrls: extraOpts?.usedVideoUrls,
             reelId: reel?.id
           });

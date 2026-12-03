@@ -30,6 +30,86 @@ function hashKey(str: string): string {
   return crypto.createHash('md5').update(str).digest('hex').slice(0, 16);
 }
 
+const BAD_ARCHIVAL_TITLE_PATTERN = /flag|icon|symbol|logo|insignia|emblem|coat_of_arms|collage|diptych|triptych|montage|multi[-_]?panel|souvenir|postcard[-_]?rack|gift[-_]?shop|qr[-_]?code|barcode|locator[-_]?map|blank[-_]?map|wikimedia|commons[-_]?logo|oojs|ambox|edit-clear|question_book|padlock|stub|wiki/i;
+
+/**
+ * Queries English Wikipedia's curated article media-list for authentic historical photographs
+ * directly embedded on the topic's encyclopedia entry (far cleaner than raw keyword search).
+ */
+async function fetchWikipediaArticleImages(
+  searchTerms: string[],
+  options: ArchivalFetchOptions
+): Promise<Array<{ title: string; url: string; width: number; height: number; mime: string }>> {
+  const headers = {
+    'User-Agent': 'TheUntoldArchive/1.0 (contact@theuntoldarch.com; documentary education project)'
+  };
+
+  for (const rawTerm of searchTerms.slice(0, 3)) {
+    const cleanTerm = rawTerm
+      .replace(/^(the|a|an)\s+/i, '')
+      .replace(/[:\-\—\(].*$/, '')
+      .trim();
+    if (cleanTerm.length < 4) continue;
+
+    try {
+      const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(cleanTerm)}&srlimit=2&format=json`;
+      const sResp = await fetch(searchUrl, { headers, signal: AbortSignal.timeout(7000) });
+      if (!sResp.ok) continue;
+      const sData: any = await sResp.json();
+      const hits: any[] = sData?.query?.search || [];
+
+      for (const hit of hits) {
+        const pageTitle = String(hit?.title || '').trim();
+        if (!pageTitle) continue;
+        const mediaUrl = `https://en.wikipedia.org/api/rest_v1/page/media-list/${encodeURIComponent(pageTitle.replace(/ /g, '_'))}`;
+        const mResp = await fetch(mediaUrl, { headers, signal: AbortSignal.timeout(8000) });
+        if (!mResp.ok) continue;
+        const mData: any = await mResp.json();
+        const items: any[] = Array.isArray(mData?.items) ? mData.items : [];
+
+        const candidates: Array<{ title: string; url: string; width: number; height: number; mime: string }> = [];
+        for (const item of items) {
+          if (item?.type !== 'image') continue;
+          const title = String(item?.title || '');
+          if (!title || BAD_ARCHIVAL_TITLE_PATTERN.test(title)) continue;
+          if (/\.svg$/i.test(title)) continue;
+          if (options.usedTitles?.has(title)) continue;
+
+          // Pick highest-resolution srcset entry available (prefer >= 800px)
+          const srcset: any[] = Array.isArray(item?.srcset) ? item.srcset : [];
+          const bestSrc = srcset[srcset.length - 1]?.src || srcset[0]?.src || '';
+          if (!bestSrc) continue;
+          const fullUrl = bestSrc.startsWith('//') ? `https:${bestSrc}` : bestSrc;
+          if (options.usedUrls?.has(fullUrl)) continue;
+
+          const width = Number(item?.original?.width || srcset[srcset.length - 1]?.width || 1000);
+          const height = Number(item?.original?.height || srcset[srcset.length - 1]?.height || 800);
+          if (width > 0 && height > 0) {
+            const ratio = width / height;
+            if (ratio < 0.42 || ratio > 2.4) continue;
+          }
+
+          candidates.push({
+            title,
+            url: fullUrl,
+            width,
+            height,
+            mime: 'image/jpeg'
+          });
+        }
+
+        if (candidates.length > 0) {
+          console.info(`[Archival Engine] 📖 Found ${candidates.length} curated Wikipedia photos from "${pageTitle}" for "${cleanTerm}".`);
+          return candidates;
+        }
+      }
+    } catch {
+      // Fall through cleanly to Wikimedia Commons search
+    }
+  }
+  return [];
+}
+
 /**
  * Searches Wikimedia Commons for authentic, public-domain historical photographs,
  * vintage newspaper clippings, declassified documents, and satellite images.
@@ -84,6 +164,64 @@ export async function fetchWikimediaArchivalImage(
   }
 
   const uniqueCandidates = Array.from(new Set(candidates));
+
+  // TIER 1A: Curated Wikipedia Article Media-List (exact photographs of the actual event/place/artifact)
+  const wikiArticleImgs = await fetchWikipediaArticleImages(uniqueCandidates, options);
+  for (const chosen of wikiArticleImgs.slice(0, 4)) {
+    try {
+      const cacheKey = hashKey(chosen.url);
+      const cachePattern = path.join(ARCHIVAL_CACHE_DIR, `wiki-${cacheKey}.jpg`);
+      if (fsSync.existsSync(cachePattern) && (await fs.stat(cachePattern)).size > 20000) {
+        if (options.usedUrls) options.usedUrls.add(chosen.url);
+        if (options.usedTitles) options.usedTitles.add(chosen.title);
+        recordVisualUsage({
+          assetType: 'archival_image',
+          source: 'wikimedia',
+          sourceUrl: chosen.url,
+          identifier: chosen.title,
+          query: uniqueCandidates[0] || query,
+          reelId: options.reelId
+        });
+        return {
+          source: 'wikimedia-commons',
+          filePath: cachePattern,
+          title: chosen.title,
+          mimeType: chosen.mime,
+          url: chosen.url
+        };
+      }
+
+      const imgResp = await fetch(chosen.url, {
+        headers: { 'User-Agent': 'TheUntoldArchive/1.0 (contact@theuntoldarch.com)' },
+        signal: AbortSignal.timeout(15000)
+      });
+      if (!imgResp.ok) continue;
+      const arrayBuf = await imgResp.arrayBuffer();
+      if (arrayBuf.byteLength < 20000) continue;
+
+      await fs.writeFile(cachePattern, Buffer.from(arrayBuf));
+      if (options.usedUrls) options.usedUrls.add(chosen.url);
+      if (options.usedTitles) options.usedTitles.add(chosen.title);
+      recordVisualUsage({
+        assetType: 'archival_image',
+        source: 'wikimedia',
+        sourceUrl: chosen.url,
+        identifier: chosen.title,
+        query: uniqueCandidates[0] || query,
+        reelId: options.reelId
+      });
+      console.info(`[Archival Engine] ✅ Locked curated Wikipedia photo "${chosen.title}" (${arrayBuf.byteLength} bytes).`);
+      return {
+        source: 'wikimedia-commons',
+        filePath: cachePattern,
+        title: chosen.title,
+        mimeType: chosen.mime,
+        url: chosen.url
+      };
+    } catch {
+      // Try next Wikipedia photo
+    }
+  }
 
   for (const targetQuery of uniqueCandidates.slice(0, 5)) {
     try {

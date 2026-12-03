@@ -174,13 +174,13 @@ export function buildSceneSvg(opts: OverlayOptions): string {
     `}
   `;
 
-  // Minimalist Archival Framing: Keeps center imagery clear while surfacing crisp upper headline context
+  // Minimalist Archival Framing: Keeps center imagery clear while surfacing crisp upper hook headline context
   const cornerColor = accent || '#d4af37';
   const cleanHeadline = rawHeadline.replace(/\s+/g, ' ').trim();
-  const headlineLines = cleanHeadline.length >= 3 ? wrapSvgText(cleanHeadline.toUpperCase(), 24).slice(0, 2) : [];
-  const headlineBoxH = headlineLines.length === 1 ? 74 : 116;
-  const headlineFontSize = headlineLines.length === 1 ? 35 : 31;
-  const reticleTopY = headlineLines.length === 0 ? 240 : headlineLines.length === 1 ? 314 : 356;
+  const headlineLines = cleanHeadline.length >= 3 ? wrapSvgText(cleanHeadline.toUpperCase(), 22).slice(0, 2) : [];
+  const headlineBoxH = headlineLines.length === 1 ? 82 : 126;
+  const headlineFontSize = headlineLines.length === 1 ? 38 : 34;
+  const reticleTopY = headlineLines.length === 0 ? 240 : headlineLines.length === 1 ? 320 : 366;
 
   const headlineBannerSvg = headlineLines.length > 0 ? `
       <g transform="translate(100, 214)">

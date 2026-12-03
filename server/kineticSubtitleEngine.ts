@@ -77,10 +77,10 @@ export async function generateKineticAssSubtitles(
   const workDir = path.join(process.cwd(), 'data', 'media', 'subtitles');
   await fs.mkdir(workDir, { recursive: true });
 
-  const defaultFont = process.platform === 'win32' ? 'Arial' : 'DejaVu Sans';
+  const defaultFont = process.platform === 'win32' ? 'Arial' : 'Liberation Sans';
   const font = options.fontName || defaultFont;
-  const fontSize = options.fontSize || 72;
-  const marginV = options.marginV || 860; // Sweet spot in lower-center vertical safe zone
+  const fontSize = options.fontSize || 76;
+  const marginV = options.marginV || 620; // Lower-middle safe zone above Instagram UI & below center subject
   const accentAssColor = hexToAssColor(options.accentHex || '#d4af37');
 
   const assHeader = [
@@ -92,7 +92,7 @@ export async function generateKineticAssSubtitles(
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: KineticBold,${font},${fontSize},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,3,2,60,60,${marginV},1`,
+    `Style: KineticBold,${font},${fontSize},&H00FFFFFF,&H000000FF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,7,3,2,60,60,${marginV},1`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
