@@ -5961,7 +5961,9 @@ const GENERIC_NICHE_STOPWORDS = new Set([
   'system', 'network', 'structure', 'complex', 'facility', 'chamber', 'tunnel',
   'water', 'ocean', 'earth', 'island', 'mountain', 'depths', 'floors', 'buried',
   'infinite', 'forbidden', 'unexplained', 'forgotten', 'unknown', 'lost',
-  'crash', 'flight', 'heist', 'vault', 'rescue', 'disaster', 'event', 'crisis'
+  'crash', 'flight', 'heist', 'vault', 'rescue', 'disaster', 'event', 'crisis',
+  'megalithic', 'monolithic', 'crater', 'submerged', 'archaeological', 'observatory',
+  'terraces', 'pyramid', 'catacombs', 'expedition', 'cave', 'caves', 'pillars', 'temple'
 ]);
 
 // High-distinctiveness single-word entities/places where a single shared token proves topic overlap
@@ -6468,15 +6470,8 @@ function autonomousIdeaQualityIssue(topicInfo: { topic: string; ideaHook: string
   const topic = String(topicInfo.topic || '').trim();
   const hook = String(topicInfo.ideaHook || '').trim();
   if (topic.length < 10) return 'topic is too vague or short';
-  if (hook.length < 6 || hook.length > 260) return 'hook length is invalid';
+  if (hook.length < 6 || hook.length > 500) return 'hook length is invalid';
   if (GENERIC_HOOK_PATTERNS.some(pattern => pattern.test(hook))) return 'hook uses a generic or overused AI pattern';
-
-  const topicWords = contentWordSet(topic);
-  const hookWords = contentWordSet(hook);
-  const sharedWords = [...topicWords].filter(word => hookWords.has(word));
-  if (sharedWords.length < 1) {
-    return 'hook does not contain enough specific subject language from the researched topic';
-  }
 
   // Deduplication check: Only check the SUBJECT TITLE (`topic`) against historical subject titles,
   // NOT full 40-word prose hooks (which falsely match unrelated stories via common words).
